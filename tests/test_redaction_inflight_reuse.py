@@ -1,0 +1,102 @@
+"""TAX-12419: a POST for bytes whose redaction is still running reuses that task.
+
+Synthetic page text only; no identifier is involved.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+
+import fitz
+import pytest
+from fastapi import BackgroundTasks
+
+from app.models.requests import RedactIdentifiersRequest
+from app.routes import redact as route
+from app.services import cache_service, task_service
+
+
+def _scan_bytes(words: str) -> bytes:
+    doc = fitz.open()
+    doc.new_page().insert_text((72, 100), words, fontsize=11)
+    return doc.tobytes()
+
+
+def _post(data: bytes, text_fallback: bool = False) -> tuple[dict, BackgroundTasks]:
+    request = RedactIdentifiersRequest(
+        content_base64=base64.b64encode(data).decode(), text_fallback=text_fallback
+    )
+    background = BackgroundTasks()
+    answer = asyncio.run(route.redact_identifiers(request, background))
+    return answer, background
+
+
+def _run(background: BackgroundTasks) -> None:
+    for task in background.tasks:
+        task.func(*task.args, **task.kwargs)
+
+
+@pytest.fixture(autouse=True)
+def _scan_needs_ocr(monkeypatch):
+    monkeypatch.setattr(route.identifier_redaction, "needs_ocr", lambda page: True)
+    monkeypatch.setattr(cache_service, "get_cached", lambda *a, **k: None)
+    monkeypatch.setattr(cache_service, "put_cached", lambda *a, **k: None)
+    route._inflight.clear()
+    yield
+    route._inflight.clear()
+
+
+def test_a_second_post_for_running_bytes_gets_the_same_task_and_starts_nothing():
+    data = _scan_bytes("a reused scan page")
+    first, first_bg = _post(data)
+    second, second_bg = _post(data)
+    assert first["status"] == "pending"
+    assert second == {"success": True, "task_id": first["task_id"], "status": "pending"}
+    assert len(first_bg.tasks) == 1
+    assert second_bg.tasks == []
+
+
+def test_a_finished_task_is_not_reused(monkeypatch):
+    monkeypatch.setattr(
+        route.identifier_redaction,
+        "redact_identifiers",
+        lambda data, media_type: {"pdf_bytes": b"%PDF-masked", "redactions": [], "ocr_pages": []},
+    )
+    data = _scan_bytes("a scan read once")
+    first, first_bg = _post(data)
+    _run(first_bg)
+    assert task_service.get_task(first["task_id"]).status == task_service.TaskStatus.COMPLETED
+    assert route._inflight == {}
+    again, again_bg = _post(data)
+    assert again["task_id"] != first["task_id"]
+    assert len(again_bg.tasks) == 1
+
+
+def test_a_failed_task_is_released_so_the_next_post_tries_again(monkeypatch):
+    def boom(data, media_type):
+        raise RuntimeError("OCR did not finish")
+
+    monkeypatch.setattr(route.identifier_redaction, "redact_identifiers", boom)
+    data = _scan_bytes("a scan that failed")
+    first, first_bg = _post(data)
+    _run(first_bg)
+    assert task_service.get_task(first["task_id"]).status == task_service.TaskStatus.FAILED
+    assert route._inflight == {}
+    again, again_bg = _post(data)
+    assert again["task_id"] != first["task_id"]
+    assert len(again_bg.tasks) == 1
+
+
+def test_a_text_fallback_post_never_shares_a_task_with_a_plain_one():
+    data = _scan_bytes("one scan, two answer kinds")
+    plain, _ = _post(data, text_fallback=False)
+    fallback, fallback_bg = _post(data, text_fallback=True)
+    assert fallback["task_id"] != plain["task_id"]
+    assert len(fallback_bg.tasks) == 1
+
+
+def test_different_bytes_get_their_own_task():
+    first, _ = _post(_scan_bytes("first scan"))
+    second, second_bg = _post(_scan_bytes("second scan"))
+    assert second["task_id"] != first["task_id"]
+    assert len(second_bg.tasks) == 1

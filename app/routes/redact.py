@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import threading
 import time
 
 import structlog
@@ -77,10 +78,59 @@ def _text_fallback_payload(data: bytes, media_type: str, reason: str) -> dict:
     }
 
 
+# TAX-12419: a redaction that needs OCR runs for minutes, and its result is
+# cached only when it finishes. A caller that gave up waiting for the answer
+# to its POST (the SaaS aborts after 120 s) sent the same bytes again, and
+# each POST started another OCR of the same scan: on 2026-12-01 about 18
+# files reached this route 5-28 times each in two hours, the OCR queue waited
+# ~15 min per unit, and every POST timed out in turn. While a task for the
+# same bytes and the same answer kind is still pending or processing, a POST
+# gets that task's id and starts nothing.
+_inflight_lock = threading.Lock()
+_inflight: dict[tuple[str, str, bool], str] = {}
+
+
+def _inflight_key(source_hash: str, media_type: str, text_fallback: bool) -> tuple[str, str, bool]:
+    # The answer kind is part of the key: a caller that did not ask for the
+    # masked-text fallback must never receive it in place of a refusal.
+    return (source_hash, media_type, bool(text_fallback))
+
+
+def _running_task_for(key: tuple[str, str, bool]) -> str | None:
+    """The id of a still-running task for ``key``, or None (stale entry dropped)."""
+    with _inflight_lock:
+        task_id = _inflight.get(key)
+        if task_id is None:
+            return None
+        task = task_service.get_task(task_id)
+        if task is not None and task.status in (
+            task_service.TaskStatus.PENDING,
+            task_service.TaskStatus.PROCESSING,
+        ):
+            return task_id
+        _inflight.pop(key, None)
+        return None
+
+
+def _release_inflight(key: tuple[str, str, bool], task_id: str) -> None:
+    with _inflight_lock:
+        if _inflight.get(key) == task_id:
+            del _inflight[key]
+
+
 def _run_identifier_redaction(
     task_id: str, data: bytes, media_type: str, source_hash: str, text_fallback: bool = False
 ):
     """Background worker: OCR is CPU-bound for minutes, so plain ``def``."""
+    try:
+        _redact_in_background(task_id, data, media_type, source_hash, text_fallback)
+    finally:
+        _release_inflight(_inflight_key(source_hash, media_type, text_fallback), task_id)
+
+
+def _redact_in_background(
+    task_id: str, data: bytes, media_type: str, source_hash: str, text_fallback: bool
+):
     task_service.set_processing(task_id)
     try:
         payload = _redaction_payload(identifier_redaction.redact_identifiers(data, media_type))
@@ -138,7 +188,14 @@ async def redact_identifiers(request: RedactIdentifiersRequest, background_tasks
         # before; minutes of OCR it will not use are not started (TAX-4858 C).
         return {"success": True, "status": "needs_ocr"}
     if needs_ocr:
+        key = _inflight_key(source_hash, request.media_type, request.text_fallback)
+        running = _running_task_for(key)
+        if running is not None:
+            log.info("redaction_task_reused", task_id=running)
+            return {"success": True, "task_id": running, "status": "pending"}
         task = task_service.create_task(_OPERATION)
+        with _inflight_lock:
+            _inflight[key] = task.id
         background_tasks.add_task(
             _run_identifier_redaction, task.id, data, request.media_type, source_hash,
             request.text_fallback,

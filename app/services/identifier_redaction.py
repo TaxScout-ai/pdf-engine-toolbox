@@ -1075,12 +1075,26 @@ def redact_identifiers(
 ) -> dict:
     """Redact every identifier and prove none is left.
 
-    Returns {"pdf_bytes", "redactions": [{page, kind, last4, source}], "ocr_pages"}.
+    Returns {"pdf_bytes", "redactions": [{page, kind, last4, source}],
+    "masked_references", "ocr_pages", "client_hidden_regions"}; the last lists
+    areas the client blacked out before upload (TAX-12809, see
+    client_hidden_regions.py).
     Raises RedactionIncompleteError when the check finds an identifier after redaction.
     """
     pdf_bytes = _as_pdf(data, media_type)
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    found, ocr_pages = _scan(doc, pdf_bytes, ocr)
+    read: dict[int, list[Word]] = {}
+
+    def ocr_and_keep(pdf: bytes, pages: list[int]) -> dict[int, list[Word]]:
+        # The scan's own OCR words also serve the client-fill labels: no
+        # second OCR pass.
+        words = ocr(pdf, pages)
+        read.update(words)
+        return words
+
+    found, ocr_pages = _scan(doc, pdf_bytes, ocr_and_keep)
+    # Before any box of ours is drawn, so our own fills are never counted.
+    hidden = client_hidden_regions(doc, read)
 
     for f in found:
         for rect in f.rects:
@@ -1147,7 +1161,38 @@ def redact_identifiers(
         ],
         "masked_references": sum(f.kind == "reference" for f in found),
         "ocr_pages": ocr_pages,
+        "client_hidden_regions": hidden,
     }
+
+
+def client_hidden_regions(
+    doc: fitz.Document, words_by_page: dict[int, list[Word]] | None = None
+) -> list[dict]:
+    """Areas the client hid themselves (TAX-12809); [] if detection fails.
+
+    It is a hint for the app, so it must never fail a redaction.
+    """
+    from app.services.client_hidden_regions import detect_client_hidden_regions
+
+    try:
+        return detect_client_hidden_regions(doc, words_by_page)
+    except Exception as e:
+        log.warning("client_hidden_regions_failed", error=type(e).__name__)
+        return []
+
+
+def client_hidden_regions_of(data: bytes, media_type: str = "application/pdf") -> list[dict]:
+    """The same hint for the text fallback, read from the text layer only.
+
+    No OCR words there (the fallback OCR returns text, not boxes), so a scan's
+    client fills are reported without a label (score at most 0.5).
+    """
+    try:
+        doc = fitz.open(stream=_as_pdf(data, media_type), filetype="pdf")
+    except Exception as e:
+        log.warning("client_hidden_regions_failed", error=type(e).__name__)
+        return []
+    return client_hidden_regions(doc)
 
 
 # ---------------------------------------------------------------------------

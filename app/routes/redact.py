@@ -65,6 +65,9 @@ def _redaction_payload(result: dict) -> dict:
         "pdf_base64": base64.b64encode(result["pdf_bytes"]).decode("ascii"),
         "redactions": result["redactions"],
         "ocr_pages": result["ocr_pages"],
+        # TAX-12809: areas the client blacked out before upload, so the app
+        # can tell them from a mask of ours that failed.
+        "client_hidden_regions": result.get("client_hidden_regions", []),
     }
 
 
@@ -75,6 +78,7 @@ def _text_fallback_payload(data: bytes, media_type: str, reason: str) -> dict:
         "text_only": True,
         "reason": f"redaction_incomplete: {reason}",
         "pages": identifier_redaction.masked_text_pages(data, media_type),
+        "client_hidden_regions": identifier_redaction.client_hidden_regions_of(data, media_type),
     }
 
 

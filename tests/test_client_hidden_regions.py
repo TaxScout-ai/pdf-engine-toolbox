@@ -218,3 +218,26 @@ def test_detection_is_cheap_per_page(pages):
     per_page_ms = (time.perf_counter() - start) * 1000 / pages
     print(f"client_hidden_regions: {per_page_ms:.1f} ms per page")
     assert per_page_ms < 50
+
+
+def test_a_page_of_many_solid_marks_is_bounded():
+    """AppSec review of #44: a crafted page of hundreds of field-shaped boxes
+    next to labels yields at most _MAX_REGIONS regions, quickly."""
+    import time
+
+    from app.services import client_hidden_regions as chr_mod
+
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    for row in range(40):
+        y = 20 + row * 19
+        page.insert_text((20, y + 10), "SSN", fontsize=8)
+        for col in range(5):
+            x = 60 + col * 105
+            page.draw_rect(fitz.Rect(x, y, x + 90, y + 12), color=(0, 0, 0), fill=(0, 0, 0))
+    started = time.monotonic()
+    regions = chr_mod.detect_client_hidden_regions(doc)
+    assert len(regions) <= chr_mod._MAX_REGIONS
+    assert time.monotonic() - started < chr_mod._BUDGET_S + 2
+    scores = [r["score"] for r in regions]
+    assert scores == sorted(scores, reverse=True)

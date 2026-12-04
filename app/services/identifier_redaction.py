@@ -1192,7 +1192,10 @@ def client_hidden_regions_of(data: bytes, media_type: str = "application/pdf") -
     except Exception as e:
         log.warning("client_hidden_regions_failed", error=type(e).__name__)
         return []
-    return client_hidden_regions(doc)
+    try:
+        return client_hidden_regions(doc)
+    finally:
+        doc.close()
 
 
 # ---------------------------------------------------------------------------

@@ -20,12 +20,16 @@ Nothing read from the page leaves this module except the label category
 from __future__ import annotations
 
 import re
+import time
 
 import cv2
 import fitz
 import numpy as np
+import structlog
 
 from app.services.identifier_redaction import Word, _lines, text_layer_words
+
+log = structlog.get_logger()
 
 # Solid fill next to a field label.
 LIKELY_HIDDEN_SCORE = 0.75
@@ -37,6 +41,13 @@ _MIN_SCORE = 0.3
 _SCALE = 1.0
 _MAX_SIDE_PX = 1700
 _MAX_PAGES = 30
+# Bounds for a crafted or pathological PDF (AppSec review of #44): at most
+# this many boxes and label words per page, regions per document, and
+# seconds of wall clock for the whole detection.
+_MAX_BOXES_PER_PAGE = 50
+_MAX_WORDS_PER_PAGE = 5000
+_MAX_REGIONS = 50
+_BUDGET_S = 3.0
 
 _DARK = 60  # gray level under which a pixel counts as fill
 _MIN_FILL = 0.9  # dark share of the component's bounding box
@@ -83,12 +94,18 @@ def detect_client_hidden_regions(
     usable text layer; the text layer is always read too.
     """
     regions: list[dict] = []
+    deadline = time.monotonic() + _BUDGET_S
     for i in range(min(len(doc), _MAX_PAGES)):
+        if time.monotonic() > deadline:
+            log.warning("client_hidden_regions_budget", pages_read=i)
+            break
         page = doc[i]
         boxes = _solid_boxes(page)
         if not boxes:
             continue
-        words = text_layer_words(page) + list((words_by_page or {}).get(i, []))
+        words = (text_layer_words(page) + list((words_by_page or {}).get(i, [])))[
+            :_MAX_WORDS_PER_PAGE
+        ]
         # Shapes and "left of / above" are judged as the page is shown: a scan
         # turned upright by /Rotate reads sideways in unrotated points.
         if page.rotation:
@@ -108,7 +125,9 @@ def detect_client_hidden_regions(
                 "score": round(score, 2),
                 "near_label": near,
             })
-    return regions
+    # The strongest first; a document with more is not a few hidden fields.
+    regions.sort(key=lambda r: -r["score"])
+    return regions[:_MAX_REGIONS]
 
 
 def _solid_boxes(page: fitz.Page) -> list[tuple[fitz.Rect, float]]:
@@ -146,7 +165,10 @@ def _solid_boxes(page: fitz.Page) -> list[tuple[fitz.Rect, float]]:
         quality = (min(1.0, (ratio - _MIN_FILL) / 0.05) + (1.0 - spread / _MAX_INNER_STD)) / 2
         rect = fitz.Rect(x0, y0, x0 + bw, y0 + bh) / scale
         out.append((rect, quality))
-    return out
+    # The largest boxes first: hidden fields are field-sized, and a page of
+    # thousands of small solid marks must not cost thousands of label scans.
+    out.sort(key=lambda b: -b[0].get_area())
+    return out[:_MAX_BOXES_PER_PAGE]
 
 
 def _labels(words: list[Word]) -> list[tuple[str, fitz.Rect]]:

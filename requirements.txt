@@ -1,4 +1,8 @@
 fastapi==0.149.0
+# FastAPI 0.149 native telemetry calls opentelemetry._logs.get_logger(name, version,
+# provider, schema_url=...) positionally; opentelemetry-api 1.46.0 broke that call and
+# every request (even /health) answered 500 after a fresh build on 2026-12-04 (TAX-12976).
+opentelemetry-api==1.45.1
 # Explicit security floor for the existing FastAPI ASGI dependency.
 starlette==1.9.0
 uvicorn[standard]==0.41.0

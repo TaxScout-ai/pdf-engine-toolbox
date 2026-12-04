@@ -93,12 +93,29 @@ def detect_client_hidden_regions(
     or they are counted. ``words_by_page`` adds OCR words for pages without a
     usable text layer; the text layer is always read too.
     """
+    return detect_client_hidden(doc, words_by_page)["regions"]
+
+
+def detect_client_hidden(
+    doc: fitz.Document,
+    words_by_page: dict[int, list[Word]] | None = None,
+) -> dict:
+    """The regions of ``detect_client_hidden_regions`` and how much was read.
+
+    Returns ``{"regions", "pages_checked", "page_count"}``. TAX-12976: past
+    ``_MAX_PAGES`` or the time budget the rest of the document is not read, so
+    "no region" on a long document only covers ``pages_checked`` pages; the
+    app needs both counts to say so.
+    """
     regions: list[dict] = []
+    page_count = len(doc)
+    pages_checked = 0
     deadline = time.monotonic() + _BUDGET_S
-    for i in range(min(len(doc), _MAX_PAGES)):
+    for i in range(min(page_count, _MAX_PAGES)):
         if time.monotonic() > deadline:
             log.warning("client_hidden_regions_budget", pages_read=i)
             break
+        pages_checked = i + 1
         page = doc[i]
         boxes = _solid_boxes(page)
         if not boxes:
@@ -125,9 +142,17 @@ def detect_client_hidden_regions(
                 "score": round(score, 2),
                 "near_label": near,
             })
+    if pages_checked < page_count:
+        # Counts only: nothing read from the pages goes to the log.
+        log.info("client_hidden_regions_pages_skipped",
+                 pages_checked=pages_checked, page_count=page_count)
     # The strongest first; a document with more is not a few hidden fields.
     regions.sort(key=lambda r: -r["score"])
-    return regions[:_MAX_REGIONS]
+    return {
+        "regions": regions[:_MAX_REGIONS],
+        "pages_checked": pages_checked,
+        "page_count": page_count,
+    }
 
 
 def _solid_boxes(page: fitz.Page) -> list[tuple[fitz.Rect, float]]:

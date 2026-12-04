@@ -5,11 +5,18 @@ Synthetic pages only, drawn in the test (area 9xx SSNs are never issued).
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import re
 import time
 
 import fitz
 import pytest
+from fastapi import BackgroundTasks
+from structlog.testing import capture_logs
 
+from app.models.requests import RedactIdentifiersRequest
+from app.services import cache_service
 from app.services import client_hidden_regions as chr_
 from app.services import identifier_redaction as ir
 from app.services.client_hidden_regions import (
@@ -169,13 +176,15 @@ def test_a_detector_failure_never_fails_the_redaction(monkeypatch):
     def boom(*_a, **_k):
         raise RuntimeError("render failed")
 
-    monkeypatch.setattr(chr_, "detect_client_hidden_regions", boom)
+    monkeypatch.setattr(chr_, "detect_client_hidden", boom)
     doc, page = _page()
     _label(page, f"{SSN_LABEL} 912-34-5678")
 
     result = ir.redact_identifiers(doc.tobytes(), ocr=lambda *_: {})
 
     assert result["client_hidden_regions"] == []
+    assert result["client_hidden_pages_checked"] == 0
+    assert result["client_hidden_page_count"] == 1
     assert [r["kind"] for r in result["redactions"]] == ["ssn"]
 
 
@@ -186,11 +195,15 @@ def test_the_payloads_carry_the_regions(monkeypatch):
     payload = route._redaction_payload({
         "pdf_bytes": b"%PDF", "redactions": [], "ocr_pages": [],
         "client_hidden_regions": [region],
+        "client_hidden_pages_checked": 30, "client_hidden_page_count": 31,
     })
     assert payload["client_hidden_regions"] == [region]
+    assert payload["client_hidden_pages_checked"] == 30
+    assert payload["client_hidden_page_count"] == 31
     # A result cached before TAX-12809 has no key; the payload still does.
     old = route._redaction_payload({"pdf_bytes": b"%PDF", "redactions": [], "ocr_pages": []})
     assert old["client_hidden_regions"] == []
+    assert old["client_hidden_pages_checked"] == 0
 
     doc, page = _page()
     label = _label(page, SSN_LABEL)
@@ -198,9 +211,172 @@ def test_the_payloads_carry_the_regions(monkeypatch):
     monkeypatch.setattr(route.identifier_redaction, "masked_text_pages", lambda *_: [])
     fallback = route._text_fallback_payload(doc.tobytes(), "application/pdf", "refused")
     assert [r["near_label"] for r in fallback["client_hidden_regions"]] == ["ssn"]
-    assert route._text_fallback_payload(b"not a pdf", "application/pdf", "x")[
-        "client_hidden_regions"
-    ] == []
+    assert fallback["client_hidden_pages_checked"] == 1
+    assert fallback["client_hidden_page_count"] == 1
+    broken = route._text_fallback_payload(b"not a pdf", "application/pdf", "x")
+    assert broken["client_hidden_regions"] == []
+    assert broken["client_hidden_pages_checked"] == 0
+
+
+# TAX-12976: the detector reports how much of the document it read.
+
+
+def _blank_doc(pages: int) -> fitz.Document:
+    doc = fitz.open()
+    for _ in range(pages):
+        doc.new_page(width=612, height=792)
+    return doc
+
+
+def _skips(logs: list[dict]) -> list[dict]:
+    return [e for e in logs if e["event"] == "client_hidden_regions_pages_skipped"]
+
+
+def test_a_document_past_the_page_cap_reports_the_pages_it_read(monkeypatch):
+    monkeypatch.setattr(chr_, "_BUDGET_S", 600.0)  # the cap, not the clock
+    doc = _blank_doc(chr_._MAX_PAGES + 1)
+
+    with capture_logs() as logs:
+        report = chr_.detect_client_hidden(doc)
+
+    assert report["pages_checked"] == 30
+    assert report["page_count"] == 31
+    [skip] = _skips(logs)
+    # Counts only, never text from the pages.
+    assert {k: v for k, v in skip.items() if k != "log_level"} == {
+        "event": "client_hidden_regions_pages_skipped", "pages_checked": 30, "page_count": 31,
+    }
+
+
+def test_a_short_document_is_read_whole_and_logs_no_skip():
+    doc, page = _page()
+    label = _label(page, SSN_LABEL)
+    _fill(page, fitz.Rect(label.x1 + 10, label.y0 - 2, label.x1 + 110, label.y1 + 2))
+    doc.new_page(width=612, height=792)
+
+    with capture_logs() as logs:
+        report = chr_.detect_client_hidden(doc)
+
+    assert report["pages_checked"] == report["page_count"] == 2
+    assert [r["near_label"] for r in report["regions"]] == ["ssn"]
+    assert _skips(logs) == []
+    # The list form is the same regions.
+    assert detect_client_hidden_regions(doc) == report["regions"]
+
+
+def test_a_spent_time_budget_reports_the_pages_it_read(monkeypatch):
+    monkeypatch.setattr(chr_, "_BUDGET_S", -1.0)
+    doc = _blank_doc(3)
+
+    with capture_logs() as logs:
+        report = chr_.detect_client_hidden(doc)
+
+    assert (report["pages_checked"], report["page_count"]) == (0, 3)
+    assert len(_skips(logs)) == 1
+
+
+def _without_id(pdf: bytes) -> bytes:
+    """The PDF bytes without the trailer /ID, which is new on every save."""
+    return re.sub(rb"/ID\s*\[<[0-9A-Fa-f]*>\s*<[0-9A-Fa-f]*>\]", b"", pdf)
+
+
+def _no_detection(monkeypatch) -> None:
+    def called(*_a, **_k):
+        raise AssertionError("the detector ran with detect_client_hidden=False")
+
+    monkeypatch.setattr(chr_, "detect_client_hidden", called)
+    monkeypatch.setattr(chr_, "_solid_boxes", called)
+
+
+def test_redaction_without_detection_runs_no_detector_and_masks_the_same(monkeypatch):
+    doc, page = _page()
+    label = _label(page, f"{SSN_LABEL} 912-34-5678")
+    _fill(page, fitz.Rect(label.x1 + 10, label.y0 - 2, label.x1 + 110, label.y1 + 2))
+    data = doc.tobytes()
+    detected = ir.redact_identifiers(data, ocr=lambda *_: {})
+    _no_detection(monkeypatch)
+
+    skipped = ir.redact_identifiers(data, ocr=lambda *_: {}, detect_client_hidden=False)
+
+    assert skipped["client_hidden_regions"] == []
+    assert skipped["client_hidden_pages_checked"] == 0
+    assert skipped["client_hidden_page_count"] == 1
+    assert detected["client_hidden_pages_checked"] == 1
+    # The redaction itself does not change.
+    assert _without_id(skipped["pdf_bytes"]) == _without_id(detected["pdf_bytes"])
+    for key in ("redactions", "masked_references", "ocr_pages"):
+        assert skipped[key] == detected[key]
+
+
+def test_the_text_fallback_without_detection_runs_no_detector(monkeypatch):
+    from app.routes import redact as route
+
+    _no_detection(monkeypatch)
+    monkeypatch.setattr(route.identifier_redaction, "masked_text_pages", lambda *_: [])
+    doc, page = _page()
+    label = _label(page, SSN_LABEL)
+    _fill(page, fitz.Rect(label.x1 + 10, label.y0 - 2, label.x1 + 110, label.y1 + 2))
+
+    fallback = route._text_fallback_payload(doc.tobytes(), "application/pdf", "refused", False)
+
+    assert fallback["client_hidden_regions"] == []
+    assert fallback["client_hidden_pages_checked"] == 0
+    assert fallback["client_hidden_page_count"] == 1
+
+
+def _sync_post(data: bytes, **fields) -> dict:
+    from app.routes import redact as route
+
+    request = RedactIdentifiersRequest(content_base64=base64.b64encode(data).decode(), **fields)
+    return asyncio.run(route.redact_identifiers(request, BackgroundTasks()))
+
+
+@pytest.fixture
+def memory_cache(monkeypatch):
+    store: dict[str, dict] = {}
+
+    def get(source_hash, operation, params=None):
+        return store.get(cache_service._cache_key(source_hash, operation, params))
+
+    def put(source_hash, operation, payload, params=None, ttl=None):
+        store[cache_service._cache_key(source_hash, operation, params)] = payload
+
+    monkeypatch.setattr(cache_service, "get_cached", get)
+    monkeypatch.setattr(cache_service, "put_cached", put)
+    return store
+
+
+def test_a_cached_result_never_crosses_the_detection_flag(monkeypatch, memory_cache):
+    doc, page = _page()
+    label = _label(page, SSN_LABEL)
+    _fill(page, fitz.Rect(label.x1 + 10, label.y0 - 2, label.x1 + 110, label.y1 + 2))
+    page.insert_text((72, 160), "Wages tips other compensation 75250.00 Austin TX",
+                     fontsize=10, fontname="helv")
+    data = doc.tobytes()
+
+    # The default request: detection on, under the cache key it always had.
+    detected = _sync_post(data)["data"]
+    assert [r["near_label"] for r in _likely(detected["client_hidden_regions"])] == ["ssn"]
+    assert detected["client_hidden_pages_checked"] == detected["client_hidden_page_count"] == 1
+    source_hash = cache_service.content_hash(data)
+    assert list(memory_cache) == [cache_service._cache_key(
+        source_hash, "redact_identifiers", {"media_type": "application/pdf"}
+    )]
+
+    # Without detection: not served the cached detected result, detector not run.
+    _no_detection(monkeypatch)
+    skipped = _sync_post(data, detect_client_hidden=False)
+    assert skipped["data"]["client_hidden_regions"] == []
+    assert skipped["data"]["client_hidden_pages_checked"] == 0
+    assert _without_id(base64.b64decode(skipped["data"]["pdf_base64"])) == _without_id(
+        base64.b64decode(detected["pdf_base64"])
+    )
+    assert skipped["data"]["redactions"] == detected["redactions"]
+    assert len(memory_cache) == 2
+
+    # Each flag is now answered from its own entry.
+    assert _sync_post(data)["data"] == detected
+    assert _sync_post(data, detect_client_hidden=False)["data"] == skipped["data"]
 
 
 @pytest.mark.parametrize("pages", [5])

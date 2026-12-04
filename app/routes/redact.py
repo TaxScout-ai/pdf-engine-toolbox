@@ -68,18 +68,39 @@ def _redaction_payload(result: dict) -> dict:
         # TAX-12809: areas the client blacked out before upload, so the app
         # can tell them from a mask of ours that failed.
         "client_hidden_regions": result.get("client_hidden_regions", []),
+        # TAX-12976: how many pages that detection read, of how many; fewer
+        # when the document passed its page cap or time budget.
+        "client_hidden_pages_checked": result.get("client_hidden_pages_checked", 0),
+        "client_hidden_page_count": result.get("client_hidden_page_count", 0),
     }
 
 
-def _text_fallback_payload(data: bytes, media_type: str, reason: str) -> dict:
+def _text_fallback_payload(
+    data: bytes, media_type: str, reason: str, detect_client_hidden: bool = True
+) -> dict:
     """TAX-9543: the document as masked text, for when its image cannot be
     sent with every identifier hidden. Never an image."""
+    hidden = identifier_redaction.client_hidden_report_of(
+        data, media_type, detect=detect_client_hidden
+    )
     return {
         "text_only": True,
         "reason": f"redaction_incomplete: {reason}",
         "pages": identifier_redaction.masked_text_pages(data, media_type),
-        "client_hidden_regions": identifier_redaction.client_hidden_regions_of(data, media_type),
+        "client_hidden_regions": hidden["regions"],
+        "client_hidden_pages_checked": hidden["pages_checked"],
+        "client_hidden_page_count": hidden["page_count"],
     }
+
+
+def _cache_params(media_type: str, detect_client_hidden: bool) -> dict:
+    # TAX-12976: a result computed without the client-fill detection must
+    # never answer a request that asked for it, nor the reverse. The default
+    # keeps the key it had, so results cached before stay valid.
+    params: dict = {"media_type": media_type}
+    if not detect_client_hidden:
+        params["detect_client_hidden"] = False
+    return params
 
 
 # TAX-12419: a redaction that needs OCR runs for minutes, and its result is
@@ -91,16 +112,20 @@ def _text_fallback_payload(data: bytes, media_type: str, reason: str) -> dict:
 # same bytes and the same answer kind is still pending or processing, a POST
 # gets that task's id and starts nothing.
 _inflight_lock = threading.Lock()
-_inflight: dict[tuple[str, str, bool], str] = {}
+_InflightKey = tuple[str, str, bool, bool]
+_inflight: dict[_InflightKey, str] = {}
 
 
-def _inflight_key(source_hash: str, media_type: str, text_fallback: bool) -> tuple[str, str, bool]:
+def _inflight_key(
+    source_hash: str, media_type: str, text_fallback: bool, detect_client_hidden: bool = True
+) -> _InflightKey:
     # The answer kind is part of the key: a caller that did not ask for the
-    # masked-text fallback must never receive it in place of a refusal.
-    return (source_hash, media_type, bool(text_fallback))
+    # masked-text fallback must never receive it in place of a refusal, and
+    # one that asked for the client-fill detection must get it (TAX-12976).
+    return (source_hash, media_type, bool(text_fallback), bool(detect_client_hidden))
 
 
-def _running_task_for(key: tuple[str, str, bool]) -> str | None:
+def _running_task_for(key: _InflightKey) -> str | None:
     """The id of a still-running task for ``key``, or None (stale entry dropped)."""
     with _inflight_lock:
         task_id = _inflight.get(key)
@@ -116,35 +141,54 @@ def _running_task_for(key: tuple[str, str, bool]) -> str | None:
         return None
 
 
-def _release_inflight(key: tuple[str, str, bool], task_id: str) -> None:
+def _release_inflight(key: _InflightKey, task_id: str) -> None:
     with _inflight_lock:
         if _inflight.get(key) == task_id:
             del _inflight[key]
 
 
 def _run_identifier_redaction(
-    task_id: str, data: bytes, media_type: str, source_hash: str, text_fallback: bool = False
+    task_id: str,
+    data: bytes,
+    media_type: str,
+    source_hash: str,
+    text_fallback: bool = False,
+    detect_client_hidden: bool = True,
 ):
     """Background worker: OCR is CPU-bound for minutes, so plain ``def``."""
     try:
-        _redact_in_background(task_id, data, media_type, source_hash, text_fallback)
+        _redact_in_background(
+            task_id, data, media_type, source_hash, text_fallback, detect_client_hidden
+        )
     finally:
-        _release_inflight(_inflight_key(source_hash, media_type, text_fallback), task_id)
+        _release_inflight(
+            _inflight_key(source_hash, media_type, text_fallback, detect_client_hidden), task_id
+        )
 
 
 def _redact_in_background(
-    task_id: str, data: bytes, media_type: str, source_hash: str, text_fallback: bool
+    task_id: str,
+    data: bytes,
+    media_type: str,
+    source_hash: str,
+    text_fallback: bool,
+    detect_client_hidden: bool = True,
 ):
     task_service.set_processing(task_id)
     try:
-        payload = _redaction_payload(identifier_redaction.redact_identifiers(data, media_type))
-        cache_service.put_cached(source_hash, _OPERATION, payload, {"media_type": media_type})
+        payload = _redaction_payload(identifier_redaction.redact_identifiers(
+            data, media_type, detect_client_hidden=detect_client_hidden
+        ))
+        cache_service.put_cached(
+            source_hash, _OPERATION, payload, _cache_params(media_type, detect_client_hidden)
+        )
         task_service.complete_task(task_id, payload)
     except identifier_redaction.RedactionIncompleteError as e:
         if text_fallback:
             try:
                 task_service.complete_task(
-                    task_id, _text_fallback_payload(data, media_type, str(e))
+                    task_id,
+                    _text_fallback_payload(data, media_type, str(e), detect_client_hidden),
                 )
                 return
             except Exception as fallback_error:  # the refusal stands
@@ -179,7 +223,7 @@ async def redact_identifiers(request: RedactIdentifiersRequest, background_tasks
             },
         )
     source_hash = cache_service.content_hash(data)
-    params = {"media_type": request.media_type}
+    params = _cache_params(request.media_type, request.detect_client_hidden)
     cached = cache_service.get_cached(source_hash, _OPERATION, params)
     if isinstance(cached, dict):
         return {"success": True, "data": cached, "processing_time_ms": 0.0}
@@ -192,7 +236,9 @@ async def redact_identifiers(request: RedactIdentifiersRequest, background_tasks
         # before; minutes of OCR it will not use are not started (TAX-4858 C).
         return {"success": True, "status": "needs_ocr"}
     if needs_ocr:
-        key = _inflight_key(source_hash, request.media_type, request.text_fallback)
+        key = _inflight_key(
+            source_hash, request.media_type, request.text_fallback, request.detect_client_hidden
+        )
         running = _running_task_for(key)
         if running is not None:
             log.info("redaction_task_reused", task_id=running)
@@ -202,20 +248,23 @@ async def redact_identifiers(request: RedactIdentifiersRequest, background_tasks
             _inflight[key] = task.id
         background_tasks.add_task(
             _run_identifier_redaction, task.id, data, request.media_type, source_hash,
-            request.text_fallback,
+            request.text_fallback, request.detect_client_hidden,
         )
         return {"success": True, "task_id": task.id, "status": "pending"}
 
     start = time.monotonic()
     try:
         result = identifier_redaction.redact_identifiers(
-            data, request.media_type, ocr=lambda *_: {}
+            data, request.media_type, ocr=lambda *_: {},
+            detect_client_hidden=request.detect_client_hidden,
         )
     except identifier_redaction.RedactionIncompleteError as e:
         if request.text_fallback:
             return {
                 "success": True,
-                "data": _text_fallback_payload(data, request.media_type, str(e)),
+                "data": _text_fallback_payload(
+                    data, request.media_type, str(e), request.detect_client_hidden
+                ),
                 "processing_time_ms": round((time.monotonic() - start) * 1000, 2),
             }
         return JSONResponse(

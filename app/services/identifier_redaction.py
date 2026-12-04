@@ -1072,13 +1072,16 @@ def redact_identifiers(
     data: bytes,
     media_type: str = "application/pdf",
     ocr: OcrWords = ocr_words,
+    detect_client_hidden: bool = True,
 ) -> dict:
     """Redact every identifier and prove none is left.
 
     Returns {"pdf_bytes", "redactions": [{page, kind, last4, source}],
-    "masked_references", "ocr_pages", "client_hidden_regions"}; the last lists
-    areas the client blacked out before upload (TAX-12809, see
-    client_hidden_regions.py).
+    "masked_references", "ocr_pages", "client_hidden_regions",
+    "client_hidden_pages_checked", "client_hidden_page_count"}; the last three
+    list areas the client blacked out before upload and how many pages were
+    read for them (TAX-12809, TAX-12976, see client_hidden_regions.py).
+    ``detect_client_hidden=False`` skips that detection (TAX-12976).
     Raises RedactionIncompleteError when the check finds an identifier after redaction.
     """
     pdf_bytes = _as_pdf(data, media_type)
@@ -1094,7 +1097,7 @@ def redact_identifiers(
 
     found, ocr_pages = _scan(doc, pdf_bytes, ocr_and_keep)
     # Before any box of ours is drawn, so our own fills are never counted.
-    hidden = client_hidden_regions(doc, read)
+    hidden = client_hidden_report(doc, read, detect=detect_client_hidden)
 
     for f in found:
         for rect in f.rects:
@@ -1161,27 +1164,38 @@ def redact_identifiers(
         ],
         "masked_references": sum(f.kind == "reference" for f in found),
         "ocr_pages": ocr_pages,
-        "client_hidden_regions": hidden,
+        "client_hidden_regions": hidden["regions"],
+        "client_hidden_pages_checked": hidden["pages_checked"],
+        "client_hidden_page_count": hidden["page_count"],
     }
 
 
-def client_hidden_regions(
-    doc: fitz.Document, words_by_page: dict[int, list[Word]] | None = None
-) -> list[dict]:
-    """Areas the client hid themselves (TAX-12809); [] if detection fails.
+def client_hidden_report(
+    doc: fitz.Document,
+    words_by_page: dict[int, list[Word]] | None = None,
+    detect: bool = True,
+) -> dict:
+    """Areas the client hid themselves (TAX-12809) and the pages read for them.
 
-    It is a hint for the app, so it must never fail a redaction.
+    ``{"regions", "pages_checked", "page_count"}``. It is a hint for the app,
+    so it must never fail a redaction: a failure, or ``detect=False``
+    (TAX-12976), reads no page and reports none.
     """
-    from app.services.client_hidden_regions import detect_client_hidden_regions
+    none_read = {"regions": [], "pages_checked": 0, "page_count": len(doc)}
+    if not detect:
+        return none_read
+    from app.services.client_hidden_regions import detect_client_hidden
 
     try:
-        return detect_client_hidden_regions(doc, words_by_page)
+        return detect_client_hidden(doc, words_by_page)
     except Exception as e:
         log.warning("client_hidden_regions_failed", error=type(e).__name__)
-        return []
+        return none_read
 
 
-def client_hidden_regions_of(data: bytes, media_type: str = "application/pdf") -> list[dict]:
+def client_hidden_report_of(
+    data: bytes, media_type: str = "application/pdf", detect: bool = True
+) -> dict:
     """The same hint for the text fallback, read from the text layer only.
 
     No OCR words there (the fallback OCR returns text, not boxes), so a scan's
@@ -1191,9 +1205,9 @@ def client_hidden_regions_of(data: bytes, media_type: str = "application/pdf") -
         doc = fitz.open(stream=_as_pdf(data, media_type), filetype="pdf")
     except Exception as e:
         log.warning("client_hidden_regions_failed", error=type(e).__name__)
-        return []
+        return {"regions": [], "pages_checked": 0, "page_count": 0}
     try:
-        return client_hidden_regions(doc)
+        return client_hidden_report(doc, detect=detect)
     finally:
         doc.close()
 

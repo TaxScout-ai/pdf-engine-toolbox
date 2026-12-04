@@ -207,6 +207,15 @@ class RedactIdentifiersRequest(BaseModel):
             "returned then."
         ),
     )
+    detect_client_hidden: bool = Field(
+        default=True,
+        description=(
+            "TAX-12976: look for areas the client blacked out before upload "
+            "(`client_hidden_regions`, `client_hidden_pages_checked`, "
+            "`client_hidden_page_count`). False skips that detection: the "
+            "regions are [] and no page is counted as checked."
+        ),
+    )
 
 
 class DetectPiiRequest(BaseModel):

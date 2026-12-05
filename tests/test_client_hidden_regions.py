@@ -126,6 +126,46 @@ def test_ocr_words_supply_the_label_on_a_page_without_text():
     ]
 
 
+@pytest.mark.parametrize(
+    ("words", "label"),
+    [
+        # RapidOCR on a scanned W-2 (TAX-13063): the space before "number" is
+        # lost, and "nameAlex" runs a label into its value.
+        (["a", "Employee's", "social", "securitynumber"], "ssn"),
+        (["a", "Employee's", "socialsecurity", "number"], "ssn"),
+        (["b", "Employer", "identificationnumber", "(EIN)"], "ein"),
+        (["PAYER'S", "TINnumber"], "tin"),
+        (["RECIPIENT'S", "identificationnumber"], "tin"),
+        (["e", "Employee's", "nameAlex"], "name"),
+    ],
+)
+def test_ocr_labels_with_a_lost_space_still_name_the_field(words, label):
+    doc, page = _page()
+    _fill(page, fitz.Rect(53, 101, 249, 125))
+    x, row = 51.0, []
+    for text in words:
+        row.append(ir.Word(text, fitz.Rect(x, 82, x + 8 * len(text), 97)))
+        x += 8 * len(text) + 4
+
+    regions = detect_client_hidden_regions(doc, {0: row})
+
+    assert [(r["near_label"], r["score"] >= LIKELY_HIDDEN_SCORE) for r in regions] == [
+        (label, True)
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Named insured", "nameplate", "Social securityville", "Identification numeral"],
+)
+def test_words_that_only_start_like_a_label_are_not_one(text):
+    doc, page = _page()
+    _fill(page, fitz.Rect(53, 101, 249, 125))
+    row = [ir.Word(text, fitz.Rect(51, 82, 51 + 8 * len(text), 97))]
+
+    assert [r["near_label"] for r in detect_client_hidden_regions(doc, {0: row})] == [None]
+
+
 def test_a_scan_turned_upright_by_rotate_is_read_as_shown():
     # A page stored sideways and shown upright through /Rotate 90.
     src, upright = _page()

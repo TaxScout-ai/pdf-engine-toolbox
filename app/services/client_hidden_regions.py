@@ -64,19 +64,24 @@ _ABOVE_REACH_PT = 40.0
 _ABOVE_SLACK_PT = 20.0
 
 _APOS = r"['’]?s?"
+# OCR of a scan drops spaces (TAX-13063): RapidOCR reads a W-2's "social
+# security number" as "social securitynumber" and "name Alex" as "nameAlex".
+# So a label may run into "number"/"no"/"#", and "name" into a capitalised
+# value; "securityville" or "nameplate" still do not count.
+_END = r"(?=\b|number|no\b|#)"
 # In priority order: an "employer identification number" is an EIN, not the
 # generic "identification number" TIN.
 _LABELS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("ssn", re.compile(r"\b(?:SSN|ITIN|social\s+security)\b", re.IGNORECASE)),
+    ("ssn", re.compile(r"\b(?:SSN|ITIN|social\s*security)" + _END, re.IGNORECASE)),
     ("ein", re.compile(
-        r"\b(?:F?EIN|employer" + _APOS + r"\s+(?:identification|id)\b)", re.IGNORECASE,
+        r"\b(?:F?EIN|employer" + _APOS + r"\s*(?:identification|id))" + _END, re.IGNORECASE,
     )),
     ("tin", re.compile(
         r"\b(?:TIN|(?:taxpayer|recipient|payer|borrower|student)" + _APOS
-        + r"\s+(?:identification|id|tin)\b|identification\s+(?:number|no)\b)",
+        + r"\s*(?:identification|id|tin)" + _END + r"|identification\s*(?:number|no)\b)",
         re.IGNORECASE,
     )),
-    ("name", re.compile(r"\bname\b", re.IGNORECASE)),
+    ("name", re.compile(r"\bname(?=\b|(?-i:[A-Z]))", re.IGNORECASE)),
 )
 _PRIORITY = {category: n for n, (category, _) in enumerate(_LABELS)}
 

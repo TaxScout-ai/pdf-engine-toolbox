@@ -3,10 +3,23 @@
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app import build_identity
 from app.main import app
+
+
+@pytest.fixture(autouse=True)
+def development_process(monkeypatch, tmp_path):
+    """These tests describe a development process: no image identity file.
+
+    CI runs them inside the engine image (TAX-13105), which carries
+    /app/build-commit and REQUIRE_BUILD_IDENTITY=true; without this they would
+    read the image's revision instead of the development fallback.
+    """
+    monkeypatch.setattr(build_identity, "BUILD_COMMIT_PATH", tmp_path / "no-build-commit")
+    monkeypatch.setattr(build_identity.settings, "require_build_identity", False)
 
 
 @app.get("/__test_unhandled_source_offer")

@@ -66,7 +66,8 @@ _IMAGE_COVERAGE_FOR_OCR = 0.5
 
 
 # The black boxes this module drew, per page, while the check pass reads the
-# redacted document (TAX-9096). Set only around that call.
+# redacted document (TAX-9096), in shown page points: the frame
+# ``unread_text`` renders in (TAX-13087). Set only around that call.
 _OWN_FILLS: ContextVar[dict[int, list[fitz.Rect]]] = ContextVar("own_fills", default={})
 
 
@@ -88,8 +89,27 @@ class Found:
     kind: str  # "ssn" | "ein" | "tin"
     last4: str
     source: str  # "text_layer" | "ocr"
-    # The boxes to black out: everything of the identifier but its last four digits.
+    # The boxes to black out: everything of the identifier but its last four
+    # digits, in the frame of the words they came from: unrotated page points
+    # for the text layer, shown points for OCR (TAX-13087). ``_drawn_box``
+    # turns one into the box drawn on the page.
     rects: tuple[fitz.Rect, ...]
+
+
+def _drawn_box(found: Found, rect: fitz.Rect, page: fitz.Page) -> fitz.Rect:
+    """One of ``found.rects`` as the black box drawn: unrotated page points.
+
+    Vertical margin as the words read: OCR boxes hug the glyph ink. OCR reads
+    the page as shown, so on a scan turned upright by /Rotate its boxes are
+    turned back into the unrotated frame ``add_redact_annot`` draws in
+    (TAX-13087: drawn as read, the box missed the SSN and the page fell back
+    to text). A page with no /Rotate keeps its box exactly: a transform,
+    even the identity, rounds the corners to single precision.
+    """
+    box = rect + (0, -2, 0, 2)
+    if found.source == "ocr" and page.rotation:
+        return box * page.derotation_matrix
+    return box
 
 
 # OCR confusions read as digits inside numeric-looking tokens (TAX-6876).
@@ -585,7 +605,14 @@ def needs_ocr(page: fitz.Page) -> bool:
 
 
 OcrWords = Callable[[bytes, list[int]], dict[int, list[Word]]]
-"""(pdf bytes, page indices) → words per page, boxes in unrotated page points."""
+"""(pdf bytes, page indices) → words per page, boxes in shown page points.
+
+Shown points are the page as rendered, /Rotate applied (``page.rect``), the
+frame RapidOCR reads in: reading lines run left to right there, and
+``unread_text`` renders the same way. Boxes go to the unrotated frame only
+where they are drawn (``_drawn_box``) and for the client-fill detector
+(``client_hidden_report``); TAX-13087.
+"""
 
 
 def ocr_words(pdf_bytes: bytes, pages: list[int]) -> dict[int, list[Word]]:
@@ -1101,8 +1128,7 @@ def redact_identifiers(
 
     for f in found:
         for rect in f.rects:
-            # Vertical margin: OCR boxes hug the glyph ink.
-            doc[f.page].add_redact_annot(rect + (0, -2, 0, 2), fill=(0, 0, 0))
+            doc[f.page].add_redact_annot(_drawn_box(f, rect, doc[f.page]), fill=(0, 0, 0))
     for i in {f.page for f in found}:
         doc[i].apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
     redacted = doc.tobytes(garbage=4, deflate=True)
@@ -1127,7 +1153,12 @@ def redact_identifiers(
         # a dark fill".
         fills = {}
         for f in found:
-            fills.setdefault(f.page, []).extend(r + (0, -2, 0, 2) for r in f.rects)
+            # The boxes as drawn, turned to the shown frame the test renders in.
+            page = check_doc[f.page]
+            drawn = [_drawn_box(f, r, page) for r in f.rects]
+            if page.rotation:
+                drawn = [r * page.rotation_matrix for r in drawn]
+            fills.setdefault(f.page, []).extend(drawn)
         token = _OWN_FILLS.set(fills)
         try:
             check = ocr(redacted, check_pages)
@@ -1187,10 +1218,31 @@ def client_hidden_report(
     from app.services.client_hidden_regions import detect_client_hidden
 
     try:
-        return detect_client_hidden(doc, words_by_page)
+        return detect_client_hidden(doc, _unrotated_words(doc, words_by_page))
     except Exception as e:
         log.warning("client_hidden_regions_failed", error=type(e).__name__)
         return none_read
+
+
+def _unrotated_words(
+    doc: fitz.Document, words_by_page: dict[int, list[Word]] | None
+) -> dict[int, list[Word]] | None:
+    """OCR words (shown points) in unrotated page points, the detector's frame.
+
+    The detector turns every word to the shown frame itself, text-layer words
+    included; OCR words passed as read were turned twice and no label was
+    found next to a client fill on a rotated scan (TAX-13087).
+    """
+    if not words_by_page:
+        return words_by_page
+    out: dict[int, list[Word]] = {}
+    for i, words in words_by_page.items():
+        page = doc[i]
+        if page.rotation:
+            back = page.derotation_matrix
+            words = [Word(w.text, w.rect * back, w.kind) for w in words]
+        out[i] = words
+    return out
 
 
 def client_hidden_report_of(

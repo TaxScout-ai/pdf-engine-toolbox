@@ -96,7 +96,9 @@ def detect_client_hidden_regions(
     bbox in unrotated page points (the frame of the text layer and of our
     redaction boxes). Run it on the document BEFORE our own boxes are added,
     or they are counted. ``words_by_page`` adds OCR words for pages without a
-    usable text layer; the text layer is always read too.
+    usable text layer, in unrotated page points like the text layer (they are
+    turned to the shown frame here; TAX-13087); the text layer is always read
+    too.
     """
     return detect_client_hidden(doc, words_by_page)["regions"]
 

@@ -1,0 +1,59 @@
+name: Engine tests
+
+# TAX-13105: every PR runs the whole pytest suite inside the engine image built
+# from this repository's Dockerfile, so the tests see the RapidOCR models,
+# system libraries and pinned packages production runs. Before this a PR could
+# merge with every test failing. The job name is the required-check name.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine-tests:
+    name: engine-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # No step uses git against GitHub after checkout (zizmor artipacked).
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build the engine image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          # The checkout, not the git ref: the build context is what is tested.
+          context: .
+          load: true
+          push: false
+          tags: pdf-engine:ci
+          # The Dockerfile's verifier stage compares the build inputs with the
+          # public archive of this commit. github.sha is the commit checked out
+          # (for a PR, its merge commit, which codeload also serves).
+          build-args: SOURCE_COMMIT=${{ github.sha }}
+          # Layer cache: apt, pip and the model download are rebuilt only when
+          # their inputs change.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Run the tests in the engine image
+        # The image downloads and verifies the RapidOCR models at build time,
+        # so the real-OCR golden set runs here; REQUIRE_REAL_OCR=1 makes it fail
+        # rather than skip if they ever go missing. No network: a test that
+        # reaches out fails instead of depending on it. The checkout is mounted
+        # read-only and replaces the image's own copy of app/ on the path.
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE:/src:ro" -w /src \
+            -e PYTHONPATH=/opt/opencv-headless:/src \
+            -e OCR_QUEUE_KEY=ci-test-only \
+            -e REQUIRE_REAL_OCR=1 \
+            pdf-engine:ci \
+            python -m pytest -q -p no:cacheprovider -rfEX --durations=15 tests

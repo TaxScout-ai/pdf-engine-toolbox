@@ -9,7 +9,8 @@ requires-python = ">=3.12"
 asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
-    "real_ocr: reads with the real RapidOCR models; skipped where they are not provisioned",
+    "real_ocr: runs the real RapidOCR models; skipped when they are not provisioned (TAX-13105)",
+    "slow: takes a minute or more; still runs in CI (TAX-13105)",
 ]
 
 [tool.ruff]

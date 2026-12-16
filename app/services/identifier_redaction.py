@@ -1018,6 +1018,15 @@ def _as_pdf(data: bytes, media_type: str) -> bytes:
 _SKEW_MIN_DEG, _SKEW_MAX_DEG = 0.5, 10.0
 _SKEW_MIN_GAIN = 1.15
 _SKEW_PROBE_SIDE = 1200
+# Perspective leaves the sides of a levelled sheet a degree or so off, so the
+# edge against the desk still breaks into slivers. The desk around the sheet is
+# painted in the tone of the paper next to it, with _DESK_EDGE_PX of the sheet's
+# edge. It is painted in the page itself: what the checks no longer see is not
+# sent either. Only a plain desk is painted: at least _DESK_MIN_STEP levels
+# darker than the paper, most of the image frame, and without a digit-sized
+# mark on it. Any other surround stays, and the page is judged as before.
+_DESK_MIN_STEP = 40
+_DESK_EDGE_PX = 6
 
 
 def _skew_angle(gray) -> float | None:
@@ -1048,6 +1057,43 @@ def _skew_angle(gray) -> float | None:
     if abs(best) < _SKEW_MIN_DEG or sharpness(best) < _SKEW_MIN_GAIN * sharpness(0.0):
         return None
     return best
+
+
+def _without_plain_desk(rgb):
+    """The image with a plain desk around the sheet painted as paper, or the
+    image as it is when there is no such desk."""
+    import cv2
+    import numpy as np
+
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    tone = cv2.medianBlur(gray, _BACKGROUND_WINDOW)
+    frame = np.concatenate([tone[0], tone[-1], tone[:, 0], tone[:, -1]])
+    desk_tone, paper_tone = float(np.median(frame)), float(np.percentile(tone, 90))
+    if paper_tone - desk_tone < _DESK_MIN_STEP:
+        return rgb
+    alike = (np.abs(tone - desk_tone) < (paper_tone - desk_tone) / 2).astype(np.uint8)
+    _, labels = cv2.connectedComponents(alike, connectivity=8)
+    edge = np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]])
+    desk = (np.isin(labels, np.unique(edge[edge > 0]))).astype(np.uint8)
+
+    # Print or texture on the desk: not plain, so nothing is painted.
+    inner = cv2.erode(desk, np.ones((2 * _DESK_EDGE_PX + 1,) * 2, np.uint8))
+    marks = ((cv2.absdiff(gray, tone) > _DIGIT_MIN_CONTRAST) & (inner > 0)).astype(np.uint8)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(marks, 8)
+    if count > 1 and int(stats[1:, 2:4].max()) >= _DIGIT_MIN_SIZE:
+        return rgb
+
+    desk = cv2.dilate(desk, np.ones((2 * _DESK_EDGE_PX + 1,) * 2, np.uint8))
+    if desk.all():
+        return rgb
+    # Each desk pixel takes the tone of the nearest paper, so no edge is left.
+    _, nearest = cv2.distanceTransformWithLabels(
+        desk, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+    )
+    paper = desk == 0
+    tones = np.zeros((int(nearest.max()) + 1, 3), np.uint8)
+    tones[nearest[paper]] = cv2.medianBlur(rgb, _BACKGROUND_WINDOW)[paper]
+    return np.where(paper[..., None], rgb, tones[nearest])
 
 
 def _straighten_image_pages(pdf: bytes) -> bytes:
@@ -1089,6 +1135,7 @@ def _straighten_image_pages(pdf: bytes) -> bytes:
         fill = tuple(int(v) for v in np.median(frame, axis=0))
         level = cv2.warpAffine(rgb, turn, (new_w, new_h), flags=cv2.INTER_CUBIC,
                                borderMode=cv2.BORDER_CONSTANT, borderValue=fill)
+        level = _without_plain_desk(level)
         ok, png = cv2.imencode(".png", cv2.cvtColor(level, cv2.COLOR_RGB2BGR))
         if not ok:
             raise RedactionIncompleteError("an image page could not be straightened for OCR")

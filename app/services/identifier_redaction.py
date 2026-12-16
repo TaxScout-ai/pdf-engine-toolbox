@@ -1006,7 +1006,98 @@ def _as_pdf(data: bytes, media_type: str) -> bytes:
         return data
     image = fitz.open(stream=data, filetype=media_type.split("/")[-1])
     pdf = image.convert_to_pdf()
-    return _fit_image_pages(pdf)
+    return _straighten_image_pages(_fit_image_pages(pdf))
+
+
+# A photo turned by a few degrees (TAX-13795): its form rules and its sheet
+# edge break into slivers that the unread-print check reads as digits, and
+# the page refused. An image page turned by _SKEW_MIN_DEG to _SKEW_MAX_DEG is
+# turned back before OCR. The angle is the one whose row profile of the print
+# is sharpest (text lines and rules line up with the rows); it must beat the
+# page as it is by _SKEW_MIN_GAIN, or the page stays as it was.
+_SKEW_MIN_DEG, _SKEW_MAX_DEG = 0.5, 10.0
+_SKEW_MIN_GAIN = 1.15
+_SKEW_PROBE_SIDE = 1200
+
+
+def _skew_angle(gray) -> float | None:
+    """Degrees to turn the image counterclockwise so its lines run level, or
+    None when it is level already or the evidence is weak."""
+    import cv2
+    import numpy as np
+
+    scale = min(1.0, _SKEW_PROBE_SIDE / max(gray.shape))
+    small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    # Print: darker than its neighbourhood. A flat desk or paper tone is not.
+    ink = cv2.adaptiveThreshold(small, 1, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                cv2.THRESH_BINARY_INV, 25, 15)
+    if ink.sum() < 0.002 * ink.size:
+        return None
+    h, w = ink.shape
+    center = (w / 2, h / 2)
+
+    def sharpness(angle: float) -> float:
+        turn = cv2.getRotationMatrix2D(center, angle, 1.0)
+        rows = cv2.warpAffine(ink, turn, (w, h), flags=cv2.INTER_NEAREST).sum(axis=1)
+        return float(np.square(np.diff(rows.astype(np.float64))).sum())
+
+    coarse = np.arange(-_SKEW_MAX_DEG, _SKEW_MAX_DEG + 1e-9, 0.25)
+    best = max(coarse, key=sharpness)
+    fine = np.arange(best - 0.25, best + 0.25 + 1e-9, 0.05)
+    best = float(max(fine, key=sharpness))
+    if abs(best) < _SKEW_MIN_DEG or sharpness(best) < _SKEW_MIN_GAIN * sharpness(0.0):
+        return None
+    return best
+
+
+def _straighten_image_pages(pdf: bytes) -> bytes:
+    """Turn each turned image page level (see _skew_angle); others unchanged.
+
+    The new page is the old one rendered at the OCR DPI and turned, one image
+    pixel per render pixel, on a canvas large enough to keep every corner; the
+    uncovered corners take the tone of the image frame, so they add no edge.
+    """
+    import cv2
+    import numpy as np
+
+    from app.services.rapid_ocr import MAX_DPI, MAX_RENDER_PIXELS
+
+    zoom = MAX_DPI / 72
+    doc = fitz.open(stream=pdf, filetype="pdf")
+    out = fitz.open()
+    changed = False
+    for page in doc:
+        if len(page.get_image_info()) != 1 or page.get_text().strip():
+            out.insert_pdf(doc, from_page=page.number, to_page=page.number)
+            continue
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csRGB, alpha=False)
+        rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        angle = _skew_angle(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+        if angle is None:
+            out.insert_pdf(doc, from_page=page.number, to_page=page.number)
+            continue
+        h, w = rgb.shape[:2]
+        rad = math.radians(abs(angle))
+        new_w = int(math.ceil(w * math.cos(rad) + h * math.sin(rad)))
+        new_h = int(math.ceil(h * math.cos(rad) + w * math.sin(rad)))
+        fit = min(1.0, math.sqrt(MAX_RENDER_PIXELS / (new_w * new_h * 1.01)))
+        turn = cv2.getRotationMatrix2D((w / 2, h / 2), angle, fit)
+        new_w, new_h = int(new_w * fit), int(new_h * fit)
+        turn[0, 2] += new_w / 2 - w / 2
+        turn[1, 2] += new_h / 2 - h / 2
+        frame = np.concatenate([rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1]])
+        fill = tuple(int(v) for v in np.median(frame, axis=0))
+        level = cv2.warpAffine(rgb, turn, (new_w, new_h), flags=cv2.INTER_CUBIC,
+                               borderMode=cv2.BORDER_CONSTANT, borderValue=fill)
+        ok, png = cv2.imencode(".png", cv2.cvtColor(level, cv2.COLOR_RGB2BGR))
+        if not ok:
+            raise RedactionIncompleteError("an image page could not be straightened for OCR")
+        target = out.new_page(width=new_w / zoom, height=new_h / zoom)
+        target.insert_image(target.rect, stream=png.tobytes())
+        log.info("redaction_image_straightened", page_index=page.number,
+                 degrees=round(angle, 2))
+        changed = True
+    return out.tobytes() if changed else pdf
 
 
 def _fit_image_pages(pdf: bytes) -> bytes:

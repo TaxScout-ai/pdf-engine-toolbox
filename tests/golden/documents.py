@@ -186,8 +186,8 @@ def _perspective_coeffs(dst: list[tuple[float, float]], src: list[tuple[float, f
     return np.linalg.solve(np.array(rows, float), np.array(rhs, float)).tolist()
 
 
-def _phone_photo(draw, seed: int) -> bytes:
-    """A page photographed on a desk: ~3 degrees turned, keystoned, soft, noisy, JPEG."""
+def _phone_photo(draw, seed: int, degrees: float = 3.0) -> bytes:
+    """A page photographed on a desk: a few degrees turned, keystoned, soft, noisy, JPEG."""
     source = fitz.open()
     draw(source)
     paper = _gray(source[0], PHOTO_DPI).convert("RGB")
@@ -201,7 +201,7 @@ def _phone_photo(draw, seed: int) -> bytes:
     )
     paper = paper.transform((w, h), Image.Transform.PERSPECTIVE, coeffs,
                             Image.Resampling.BICUBIC, fillcolor=(150, 140, 125))
-    paper = paper.rotate(3.0, resample=Image.Resampling.BICUBIC, expand=True,
+    paper = paper.rotate(degrees, resample=Image.Resampling.BICUBIC, expand=True,
                          fillcolor=(150, 140, 125))
     paper = paper.filter(ImageFilter.GaussianBlur(radius=0.8))
     rng = np.random.default_rng(seed)
@@ -305,6 +305,17 @@ _BUILDERS = {
                                       "image/jpeg", "w2"),
     "1099int_phone_photo": lambda: _single("1099int_phone_photo", _phone_photo(_int, seed=99),
                                            "image/jpeg", "1099int"),
+    # The same photo turned further, either way (TAX-13795).
+    "w2_phone_photo_7deg": lambda: _single(
+        "w2_phone_photo_7deg", _phone_photo(_w2, seed=2, degrees=7.0), "image/jpeg", "w2"),
+    "1099int_phone_photo_7deg": lambda: _single(
+        "1099int_phone_photo_7deg", _phone_photo(_int, seed=99, degrees=7.0), "image/jpeg",
+        "1099int"),
+    "w2_phone_photo_minus5deg": lambda: _single(
+        "w2_phone_photo_minus5deg", _phone_photo(_w2, seed=2, degrees=-5.0), "image/jpeg", "w2"),
+    "1099int_phone_photo_minus5deg": lambda: _single(
+        "1099int_phone_photo_minus5deg", _phone_photo(_int, seed=99, degrees=-5.0), "image/jpeg",
+        "1099int"),
     "w2_scan_rotate90": lambda: _single("w2_scan_rotate90", _rotated_90(_w2),
                                         "application/pdf", "w2"),
     "1099int_scan_rotate90": lambda: _single("1099int_scan_rotate90", _rotated_90(_int),

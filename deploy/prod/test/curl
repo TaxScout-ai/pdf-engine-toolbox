@@ -1,0 +1,16 @@
+#!/bin/bash
+# fake Coolify API; state in $ST
+args="$*"; method=GET; data=""
+while [ $# -gt 0 ]; do case "$1" in -X) method=$2; shift;; --data) data=$2; shift;; esac; shift; done
+url="${args##* }"
+case "$method $url" in
+  "GET "*/applications/vpp*) echo "{\"git_commit_sha\":\"$(cat $ST/sha)\"}";;
+  "PATCH "*/applications/vpp*) echo "$data" | jq -r .git_commit_sha > $ST/sha; echo "pin $(cut -c1-7 $ST/sha)" >> $ST/log;;
+  "GET "*/envs) echo '[{"key":"PDF_ENGINE_EXPECTED_SOURCE_COMMIT","is_preview":false}]';;
+  "PATCH "*/envs|"POST "*/envs) echo "env $(echo "$data" | jq -r .value | cut -c1-7)" >> $ST/log;;
+  "POST "*/deploy*) n=$(($(cat $ST/n 2>/dev/null || echo 0)+1)); echo $n > $ST/n; sha=$(cat $ST/sha)
+     if grep -qx "$sha" $ST/unbuildable 2>/dev/null; then echo failed > $ST/dep$n; else echo finished > $ST/dep$n; echo "$sha" > $ST/serving; fi
+     echo "deploy $(cut -c1-7 $ST/sha)" >> $ST/log; echo "{\"deployments\":[{\"deployment_uuid\":\"d$n\"}]}";;
+  "GET "*/deployments/*) id=${url##*/}; echo "{\"status\":\"$(cat $ST/dep${id#d})\"}";;
+  *) echo "unexpected curl: $method $url" >&2; exit 22;;
+esac

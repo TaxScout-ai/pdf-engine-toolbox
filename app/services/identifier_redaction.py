@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Callable, Iterable
@@ -1008,7 +1009,8 @@ def _as_pdf(data: bytes, media_type: str) -> bytes:
     pdf = image.convert_to_pdf()
     pdf = _fit_image_pages(pdf)
     try:
-        return _straighten_image_pages(pdf)
+        with _LEVELLING:
+            return _straighten_image_pages(pdf)
     except Exception as e:  # the page as it was is judged as before
         log.warning("redaction_straighten_failed", error_type=type(e).__name__)
         return pdf
@@ -1043,6 +1045,10 @@ _DESK_MIN_TONE = 80
 _DESK_TONE_SPREAD = 16
 _DESK_MARK_CONTRAST = 4
 _DESK_EDGE_PX = 6
+# One page at a time. Levelling a 12 MP phone photo holds about 0.85 GB for
+# five seconds, the photos of one upload arrive together, and each is masked in
+# its own thread: five at once would take the whole 4 GB engine host.
+_LEVELLING = threading.Lock()
 
 
 def _skew_angle(gray) -> float | None:

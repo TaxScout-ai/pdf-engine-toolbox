@@ -158,3 +158,27 @@ def test_form_number_above_a_box_number_is_masked_as_a_wrapped_tin():
 
     box.rect.y0, box.rect.y1 = 78, 88  # further down than a wrapped line
     assert ir.find_identifiers(0, [omb, box], "ocr") == []
+
+
+def test_photos_are_levelled_one_at_a_time(monkeypatch):
+    import threading
+
+    together = threading.Barrier(2)
+    seen = []
+
+    def levelling(pdf):
+        try:
+            together.wait(timeout=2)  # passes only when two calls are inside
+            seen.append("two at once")
+        except threading.BrokenBarrierError:
+            seen.append("alone")
+        return pdf
+
+    monkeypatch.setattr(ir, "_straighten_image_pages", levelling)
+    photo = _phone_photo(_w2, seed=2, degrees=0.0)
+    threads = [threading.Thread(target=ir._as_pdf, args=(photo, "image/jpeg")) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert seen == ["alone", "alone"]

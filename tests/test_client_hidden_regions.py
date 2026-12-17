@@ -315,9 +315,21 @@ def test_a_spent_time_budget_reports_the_pages_it_read(monkeypatch):
     assert len(_skips(logs)) == 1
 
 
+# One /ID element: a hex string <…> or a literal string (…). MuPDF writes the
+# second, random element as a literal about once in a hundred saves, which
+# made the byte compare below flaky (TAX-14396).
+_ID_PART = rb"(?:<[0-9A-Fa-f]*>|\((?:\\.|[^\\)])*\))"
+
+
 def _without_id(pdf: bytes) -> bytes:
     """The PDF bytes without the trailer /ID, which is new on every save."""
-    return re.sub(rb"/ID\s*\[<[0-9A-Fa-f]*>\s*<[0-9A-Fa-f]*>\]", b"", pdf)
+    return re.sub(rb"/ID\s*\[\s*" + _ID_PART + rb"\s*" + _ID_PART + rb"\s*\]", b"", pdf)
+
+
+def test_without_id_takes_both_forms_mupdf_writes():
+    hex_id = b"/ID[<C38E><1B00A6>]"
+    literal_id = b"/ID[<C38E>({C\\2169@Z\\306Bd\\)kx/Z)]"
+    assert _without_id(b"<<" + hex_id + b">>") == _without_id(b"<<" + literal_id + b">>") == b"<<>>"
 
 
 def _no_detection(monkeypatch) -> None:

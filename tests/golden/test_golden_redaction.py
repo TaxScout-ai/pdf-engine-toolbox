@@ -20,10 +20,13 @@ from tests.golden.documents import CASES, GoldenDoc, build
 def _marks(name: str) -> list:
     doc_needs_ocr = name not in ("w2_text", "1099int_text")
     marks = [pytest.mark.real_ocr] if doc_needs_ocr else []
-    # A photo turned by a few degrees refuses on the OCR path (TAX-13795).
-    # strict: the day it passes, CI says so and the mark must go.
-    if name.endswith("_phone_photo"):
-        marks.append(pytest.mark.xfail(reason="TAX-13795", strict=True))
+    # OCR misses the "PAYER'S TIN" label on this photo, so the page refuses:
+    # the right answer for print nobody read. strict: the day OCR reads it,
+    # CI says so and the mark goes (TAX-13795).
+    if name == "1099int_phone_photo_minus5deg":
+        marks.append(pytest.mark.xfail(
+            reason="TAX-13795: OCR misses a label", strict=True,
+            raises=pytest.fail.Exception))
     if name.startswith("long_scan"):
         marks.append(pytest.mark.slow)
     return marks

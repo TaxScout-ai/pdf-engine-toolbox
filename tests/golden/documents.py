@@ -186,8 +186,8 @@ def _perspective_coeffs(dst: list[tuple[float, float]], src: list[tuple[float, f
     return np.linalg.solve(np.array(rows, float), np.array(rhs, float)).tolist()
 
 
-def _phone_photo(draw, seed: int) -> bytes:
-    """A page photographed on a desk: ~3 degrees turned, keystoned, soft, noisy, JPEG."""
+def _phone_photo(draw, seed: int, degrees: float = 3.0) -> bytes:
+    """A page photographed on a desk: a few degrees turned, keystoned, soft, noisy, JPEG."""
     source = fitz.open()
     draw(source)
     paper = _gray(source[0], PHOTO_DPI).convert("RGB")
@@ -201,7 +201,7 @@ def _phone_photo(draw, seed: int) -> bytes:
     )
     paper = paper.transform((w, h), Image.Transform.PERSPECTIVE, coeffs,
                             Image.Resampling.BICUBIC, fillcolor=(150, 140, 125))
-    paper = paper.rotate(3.0, resample=Image.Resampling.BICUBIC, expand=True,
+    paper = paper.rotate(degrees, resample=Image.Resampling.BICUBIC, expand=True,
                          fillcolor=(150, 140, 125))
     paper = paper.filter(ImageFilter.GaussianBlur(radius=0.8))
     rng = np.random.default_rng(seed)
@@ -240,11 +240,18 @@ W2_AMOUNTS = ("75250.00", "9120.50")
 INT_AMOUNTS = ("1,234.56",)
 
 
-def _single(name, data, media_type, form, *, needs_ocr=True) -> GoldenDoc:
+# A photo of the 1099-INT: "OMB No. 1545-0112" ends a line right above "1
+# Interest income", and the wrapped-number rule (_join_digit_lines) reads
+# 1545-0112 + 1 as a 9-digit TIN. The form number is masked too: over-masking,
+# never a leak, and no amount is lost (TAX-13795).
+OMB_WRAP = (0, "tin", "1121")
+
+
+def _single(name, data, media_type, form, *, needs_ocr=True, extra=()) -> GoldenDoc:
     ids, expected, kept = (
         (W2_IDS, W2_EXPECTED, W2_AMOUNTS) if form == "w2" else (INT_IDS, INT_EXPECTED, INT_AMOUNTS)
     )
-    on_page = frozenset((0, kind, last4) for kind, last4 in expected)
+    on_page = frozenset((0, kind, last4) for kind, last4 in expected) | frozenset(extra)
     return GoldenDoc(name, data, media_type, ids, on_page, kept, None, 1, needs_ocr)
 
 
@@ -304,7 +311,18 @@ _BUILDERS = {
     "w2_phone_photo": lambda: _single("w2_phone_photo", _phone_photo(_w2, seed=2),
                                       "image/jpeg", "w2"),
     "1099int_phone_photo": lambda: _single("1099int_phone_photo", _phone_photo(_int, seed=99),
-                                           "image/jpeg", "1099int"),
+                                           "image/jpeg", "1099int", extra=[OMB_WRAP]),
+    # The same photo turned further, either way (TAX-13795).
+    "w2_phone_photo_7deg": lambda: _single(
+        "w2_phone_photo_7deg", _phone_photo(_w2, seed=2, degrees=7.0), "image/jpeg", "w2"),
+    "1099int_phone_photo_7deg": lambda: _single(
+        "1099int_phone_photo_7deg", _phone_photo(_int, seed=99, degrees=7.0), "image/jpeg",
+        "1099int", extra=[OMB_WRAP]),
+    "w2_phone_photo_minus5deg": lambda: _single(
+        "w2_phone_photo_minus5deg", _phone_photo(_w2, seed=2, degrees=-5.0), "image/jpeg", "w2"),
+    "1099int_phone_photo_minus5deg": lambda: _single(
+        "1099int_phone_photo_minus5deg", _phone_photo(_int, seed=99, degrees=-5.0), "image/jpeg",
+        "1099int"),
     "w2_scan_rotate90": lambda: _single("w2_scan_rotate90", _rotated_90(_w2),
                                         "application/pdf", "w2"),
     "1099int_scan_rotate90": lambda: _single("1099int_scan_rotate90", _rotated_90(_int),

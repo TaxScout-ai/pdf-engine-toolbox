@@ -1006,7 +1006,12 @@ def _as_pdf(data: bytes, media_type: str) -> bytes:
         return data
     image = fitz.open(stream=data, filetype=media_type.split("/")[-1])
     pdf = image.convert_to_pdf()
-    return _straighten_image_pages(_fit_image_pages(pdf))
+    pdf = _fit_image_pages(pdf)
+    try:
+        return _straighten_image_pages(pdf)
+    except Exception as e:  # the page as it was is judged as before
+        log.warning("redaction_straighten_failed", error_type=type(e).__name__)
+        return pdf
 
 
 # A photo turned by a few degrees (TAX-13795): its form rules and its sheet
@@ -1022,10 +1027,21 @@ _SKEW_PROBE_SIDE = 1200
 # edge against the desk still breaks into slivers. The desk around the sheet is
 # painted in the tone of the paper next to it, with _DESK_EDGE_PX of the sheet's
 # edge. It is painted in the page itself: what the checks no longer see is not
-# sent either. Only a plain desk is painted: at least _DESK_MIN_STEP levels
-# darker than the paper, most of the image frame, and without a digit-sized
-# mark on it. Any other surround stays, and the page is judged as before.
+# sent either. So only what is surely desk is painted, and any other surround
+# stays, with the page judged as before. A plain desk:
+# - is most of the image frame and at least _DESK_MIN_STEP levels darker than
+#   the paper, but lighter than _DESK_MIN_TONE: on a darker desk a black box
+#   the client drew up to the sheet's edge would pass for desk;
+# - is one even tone, _DESK_TONE_SPREAD at most from its median: a shadowed
+#   part of the sheet has its own tone;
+# - has no digit-sized mark on it, faint ones included: _DESK_MARK_CONTRAST is
+#   taken after a blur that brings sensor noise below it;
+# - does not bite into the sheet: a photographed sheet has straight sides;
+# - has no print as dark as itself in the strip of the sheet painted with it.
 _DESK_MIN_STEP = 40
+_DESK_MIN_TONE = 80
+_DESK_TONE_SPREAD = 16
+_DESK_MARK_CONTRAST = 4
 _DESK_EDGE_PX = 6
 
 
@@ -1069,21 +1085,43 @@ def _without_plain_desk(rgb):
     tone = cv2.medianBlur(gray, _BACKGROUND_WINDOW)
     frame = np.concatenate([tone[0], tone[-1], tone[:, 0], tone[:, -1]])
     desk_tone, paper_tone = float(np.median(frame)), float(np.percentile(tone, 90))
-    if paper_tone - desk_tone < _DESK_MIN_STEP:
+    if paper_tone - desk_tone < _DESK_MIN_STEP or desk_tone < _DESK_MIN_TONE:
         return rgb
-    alike = (np.abs(tone - desk_tone) < (paper_tone - desk_tone) / 2).astype(np.uint8)
+    alike = (np.abs(tone - desk_tone) <= _DESK_TONE_SPREAD).astype(np.uint8)
     _, labels = cv2.connectedComponents(alike, connectivity=8)
     edge = np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]])
     desk = (np.isin(labels, np.unique(edge[edge > 0]))).astype(np.uint8)
+    edge_kernel = np.ones((2 * _DESK_EDGE_PX + 1,) * 2, np.uint8)
 
-    # Print or texture on the desk: not plain, so nothing is painted.
-    inner = cv2.erode(desk, np.ones((2 * _DESK_EDGE_PX + 1,) * 2, np.uint8))
-    marks = ((cv2.absdiff(gray, tone) > _DIGIT_MIN_CONTRAST) & (inner > 0)).astype(np.uint8)
+    # Print or texture on the desk, or print on a part of the sheet taken for it.
+    soft = cv2.GaussianBlur(gray, (0, 0), 2).astype(np.int16)
+    marks = ((np.abs(soft - tone) > _DESK_MARK_CONTRAST)
+             & (cv2.erode(desk, edge_kernel) > 0)).astype(np.uint8)
     count, _, stats, _ = cv2.connectedComponentsWithStats(marks, 8)
     if count > 1 and int(stats[1:, 2:4].max()) >= _DIGIT_MIN_SIZE:
         return rgb
 
-    desk = cv2.dilate(desk, np.ones((2 * _DESK_EDGE_PX + 1,) * 2, np.uint8))
+    # A bite out of the sheet's outline is part of the sheet, not desk.
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(1 - desk, 8)
+    if count < 2:
+        return rgb
+    sheet = (labels == 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())).astype(np.uint8)
+    outline, _ = cv2.findContours(sheet, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    hull = np.zeros_like(sheet)
+    cv2.fillConvexPoly(hull, cv2.convexHull(outline[0]), 1)
+    if cv2.morphologyEx(hull & desk, cv2.MORPH_OPEN, edge_kernel).any():
+        return rgb
+
+    # Print in the strip of the sheet's edge that is painted with the desk. Its
+    # first two pixels are the edge itself, as dark as the desk on any photo.
+    painted = cv2.dilate(desk, edge_kernel)
+    strip = painted & (1 - cv2.dilate(desk, np.ones((5, 5), np.uint8)))
+    ink = ((gray <= desk_tone + _DESK_TONE_SPREAD) & (strip > 0)).astype(np.uint8)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(ink, 8)
+    if count > 1 and int(stats[1:, 2:4].max()) >= _DESK_EDGE_PX // 2:
+        return rgb
+
+    desk = painted
     if desk.all():
         return rgb
     # Each desk pixel takes the tone of the nearest paper, so no edge is left.
@@ -1138,7 +1176,7 @@ def _straighten_image_pages(pdf: bytes) -> bytes:
         level = _without_plain_desk(level)
         ok, png = cv2.imencode(".png", cv2.cvtColor(level, cv2.COLOR_RGB2BGR))
         if not ok:
-            raise RedactionIncompleteError("an image page could not be straightened for OCR")
+            raise ValueError("PNG encoding failed")
         target = out.new_page(width=new_w / zoom, height=new_h / zoom)
         target.insert_image(target.rect, stream=png.tobytes())
         log.info("redaction_image_straightened", page_index=page.number,

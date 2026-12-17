@@ -24,7 +24,9 @@ def _marks(name: str) -> list:
     # the right answer for print nobody read. strict: the day OCR reads it,
     # CI says so and the mark goes (TAX-13795).
     if name == "1099int_phone_photo_minus5deg":
-        marks.append(pytest.mark.xfail(reason="TAX-13795: OCR misses a label", strict=True))
+        marks.append(pytest.mark.xfail(
+            reason="TAX-13795: OCR misses a label", strict=True,
+            raises=pytest.fail.Exception))
     if name.startswith("long_scan"):
         marks.append(pytest.mark.slow)
     return marks

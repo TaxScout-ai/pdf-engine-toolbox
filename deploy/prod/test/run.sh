@@ -23,9 +23,9 @@ check() {  # name, expected exit, expected journal, setup...
   else echo "FAIL $name: exit $rc (want $want_rc), journal $log (want $want_log)"; fails=$((fails+1)); fi
 }
 check good 0 "smoke ok aaaaaaa;pin bbbbbbb;env bbbbbbb;env bbbbbbb;deploy bbbbbbb;smoke ok bbbbbbb;"
-check broken 1 "smoke ok aaaaaaa;pin bbbbbbb;env bbbbbbb;env bbbbbbb;deploy bbbbbbb;smoke fail bbbbbbb;pin aaaaaaa;env aaaaaaa;env aaaaaaa;smoke fail aaaaaaa;deploy aaaaaaa;smoke ok aaaaaaa;" \
+check broken 1 "smoke ok aaaaaaa;pin bbbbbbb;env bbbbbbb;env bbbbbbb;deploy bbbbbbb;smoke fail bbbbbbb;pin aaaaaaa;env aaaaaaa;env aaaaaaa;look aaaaaaa;smoke fail aaaaaaa;deploy aaaaaaa;smoke ok aaaaaaa;" \
   'echo "$NEW" > "$ST/broken"'
-check unbuildable 1 "smoke ok aaaaaaa;pin bbbbbbb;env bbbbbbb;env bbbbbbb;deploy bbbbbbb;pin aaaaaaa;env aaaaaaa;env aaaaaaa;smoke ok aaaaaaa;" \
+check unbuildable 1 "smoke ok aaaaaaa;pin bbbbbbb;env bbbbbbb;env bbbbbbb;deploy bbbbbbb;pin aaaaaaa;env aaaaaaa;env aaaaaaa;look aaaaaaa;smoke ok aaaaaaa;" \
   'echo "$NEW" > "$ST/unbuildable"'
 check live-failing 2 "smoke fail aaaaaaa;" 'echo "$OLD" > "$ST/broken"'
 check already-live 0 "smoke ok bbbbbbb;" 'echo "$NEW" > "$ST/sha"; echo "$NEW" > "$ST/serving"'

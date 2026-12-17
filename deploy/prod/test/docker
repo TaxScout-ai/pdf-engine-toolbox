@@ -1,7 +1,8 @@
 #!/bin/bash
 case "$1" in
   ps) echo "u9dcmckxvq0fb0uifmb1shhr-1";;
-  exec) exp=$(printf '%s\n' "$@" | sed -n 's/^EXPECT=//p'); cat >/dev/null
+  exec) exp=$(printf '%s\n' "$@" | sed -n 's/^EXPECT=//p'); w=$(printf '%s\n' "$@" | sed -n 's/^HEALTH_WAIT_S=//p'); cat >/dev/null
+        [ "$w" = 0 ] && echo "look ${exp:0:7}" >> $ST/log
         if [ "$exp" = "$(cat $ST/serving)" ] && ! grep -qx "$exp" $ST/broken 2>/dev/null; then echo "SMOKE ok ${exp:0:7}"; echo "smoke ok ${exp:0:7}" >> $ST/log; exit 0; fi
         echo "SMOKE FAILED ${exp:0:7}"; echo "smoke fail ${exp:0:7}" >> $ST/log; exit 1;;
 esac

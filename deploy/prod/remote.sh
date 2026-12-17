@@ -44,10 +44,11 @@ deploy() {  # 0 when Coolify finished the deployment; $1=false reuses a built im
   echo "deploy $dep: still '$st' after 15 min"; return 1
 }
 
-smoke() {  # 0 when the worker's container reaches the engine at $1 and a W-2 comes back masked
+smoke() {  # 0 when the worker's container reaches the engine at $1 and a W-2 comes back masked;
+  # $2 = seconds to wait for /health to serve $1 (default 300, 0 = one look)
   local c
   c=$(docker ps --format '{{.Names}}' | grep -m1 "$WORKER") || { echo "SMOKE setup: no worker container"; return 1; }
-  docker exec -i -e EXPECT="$1" "$c" node --input-type=module - <<'JS'
+  docker exec -i -e EXPECT="$1" -e HEALTH_WAIT_S="${2:-300}" "$c" node --input-type=module - <<'JS'
 @SMOKE_JS@
 JS
 }
@@ -64,8 +65,10 @@ if pin "$NEW" && deploy && smoke "$NEW"; then
   exit 0
 fi
 echo "rolling back to ${PREV:0:7}"
-# A build that failed left the old container serving: no second restart then.
-if pin "$PREV" && { smoke "$PREV" || { deploy false && smoke "$PREV"; }; }; then
+# A build that failed left the old container serving: one look, and no second
+# restart then. (The 2026-12-17 drill waited 5 minutes here with the broken
+# engine serving.)
+if pin "$PREV" && { smoke "$PREV" 0 || { deploy false && smoke "$PREV"; }; }; then
   echo "RESULT: ROLLED BACK, ${NEW:0:7} failed; ${PREV:0:7} serves again"
   exit 1
 fi

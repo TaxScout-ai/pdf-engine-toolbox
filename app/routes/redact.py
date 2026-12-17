@@ -209,6 +209,9 @@ async def redact_identifiers(request: RedactIdentifiersRequest, background_tasks
     A document whose identifiers cannot all be removed is refused (422), never
     returned partially redacted.
     """
+    # ROLLBACK DRILL (TAX-14396): this commit is broken on purpose. Never merge.
+    return JSONResponse(status_code=500, content={"success": False, "error": {"code": "DRILL"}})
+
     try:
         data = base64.b64decode(request.content_base64, validate=True)
     except (binascii.Error, ValueError):

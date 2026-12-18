@@ -19,41 +19,42 @@ concurrency:
 jobs:
   engine-tests:
     name: engine-tests
-    runs-on: ubuntu-latest
+    # TAX-14279: our devbox builder (repo variable BUILD_RUNNER_LABEL) since
+    # GitHub-hosted jobs stopped starting on 2026-12-18; unset the variable to
+    # go back to ubuntu-latest.
+    runs-on: ${{ vars.BUILD_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # No step uses git against GitHub after checkout (zizmor artipacked).
           persist-credentials: false
+      # The self-hosted builder has no Docker daemon, only the devbox's shared
+      # rootless BuildKit, so the tests run as a build step (ci/engine-tests.Dockerfile)
+      # instead of `docker run`.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Build the engine image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
-          # The checkout, not the git ref: the build context is what is tested.
-          context: .
-          load: true
-          push: false
-          tags: pdf-engine:ci
-          # The Dockerfile's verifier stage compares the build inputs with the
-          # public archive of this commit. github.sha is the commit checked out
-          # (for a PR, its merge commit, which codeload also serves).
-          build-args: SOURCE_COMMIT=${{ github.sha }}
-          # Layer cache: apt, pip and the model download are rebuilt only when
-          # their inputs change.
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Run the tests in the engine image
+          driver: ${{ runner.environment == 'self-hosted' && 'remote' || 'docker-container' }}
+          endpoint: ${{ runner.environment == 'self-hosted' && 'unix:///run/buildkit/buildkitd.sock' || '' }}
+      - name: Build the engine image and run the tests in it
         # The image downloads and verifies the RapidOCR models at build time,
         # so the real-OCR golden set runs here; REQUIRE_REAL_OCR=1 makes it fail
         # rather than skip if they ever go missing. No network: a test that
         # reaches out fails instead of depending on it. The checkout is mounted
-        # read-only and replaces the image's own copy of app/ on the path.
-        run: |
-          docker run --rm --network none \
-            -v "$GITHUB_WORKSPACE:/src:ro" -w /src \
-            -e PYTHONPATH=/opt/opencv-headless:/src \
-            -e OCR_QUEUE_KEY=ci-test-only \
-            -e REQUIRE_REAL_OCR=1 \
-            pdf-engine:ci \
-            python -m pytest -q -p no:cacheprovider -rfEX --durations=15 tests
+        # read-only on /src and replaces the image's own copy of app/ on the path.
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        env:
+          # The Dockerfile's verifier stage compares the build inputs with the
+          # public archive of this commit. github.sha is the commit checked out
+          # (for a PR, its merge commit, which codeload also serves).
+          SOURCE_COMMIT: ${{ github.sha }}
+        with:
+          # The checkout, not the git ref: the build context is what is tested.
+          source: .
+          files: ci/docker-bake.hcl
+          targets: engine-tests
+          # Layer cache (apt, pip, the model download) on GitHub-hosted runners;
+          # the self-hosted BuildKit keeps its own.
+          set: |
+            ${{ runner.environment == 'github-hosted' && 'engine.cache-from=type=gha' || '' }}
+            ${{ runner.environment == 'github-hosted' && 'engine.cache-to=type=gha,mode=max' || '' }}

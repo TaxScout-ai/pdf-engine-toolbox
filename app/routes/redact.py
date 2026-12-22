@@ -196,7 +196,7 @@ def _redact_in_background(
                             error_type=type(fallback_error).__name__)
         task_service.fail_task(task_id, f"redaction_incomplete: {e}")
     except Exception as e:
-        task_service.fail_task(task_id, str(e))
+        task_service.fail_task(task_id, task_service.failure_reason(e))
 
 
 @router.post("/identifiers", dependencies=[Depends(require_auth)])

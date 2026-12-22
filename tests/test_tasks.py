@@ -53,3 +53,27 @@ def test_task_failure(client, auth_headers):
     data = response.json()["data"]
     assert data["status"] == "failed"
     assert "Something went wrong" in data["error"]
+
+
+def test_failure_reason_is_never_empty():
+    """TAX-15204: an exception with no text still says what it was."""
+    assert task_service.failure_reason(ValueError("bad page")) == "bad page"
+    assert task_service.failure_reason(MemoryError()) == "the engine task failed (MemoryError)"
+    assert task_service.failure_reason(ValueError(" ")) == "the engine task failed (ValueError)"
+
+
+def test_redaction_task_reports_an_exception_without_text(client, auth_headers, monkeypatch):
+    """TAX-15204: what the CPA app polls after such a failure."""
+    from app.routes import redact as route
+
+    def out_of_memory(*args, **kwargs):
+        raise MemoryError
+
+    monkeypatch.setattr(route.identifier_redaction, "redact_identifiers", out_of_memory)
+    task = task_service.create_task("redact_identifiers")
+    route._run_identifier_redaction(task.id, b"%PDF-1.4", "application/pdf", "synthetic-hash")
+
+    path = f"/tasks/{task.id}"
+    data = client.get(path, headers=auth_headers("GET", path, "")).json()["data"]
+    assert data["status"] == "failed"
+    assert data["error"] == "the engine task failed (MemoryError)"

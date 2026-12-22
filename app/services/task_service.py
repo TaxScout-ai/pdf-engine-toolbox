@@ -114,6 +114,17 @@ def complete_task(task_id: str, result: Any = None) -> None:
         log.info("task_completed", task_id=task_id)
 
 
+def failure_reason(error: Exception) -> str:
+    """The exception's own text, or its type when it has none (TAX-15204).
+
+    A MemoryError prints as an empty string, so the client got a failure with
+    no reason. The CPA app reads "the engine task failed" as the engine's
+    failure, not the file's, and sends the file again a bounded number of
+    times: keep that wording.
+    """
+    return str(error).strip() or f"the engine task failed ({type(error).__name__})"
+
+
 def fail_task(task_id: str, error: str) -> None:
     """Mark a task as failed with an error message."""
     task = _tasks.get(task_id)

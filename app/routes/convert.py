@@ -57,7 +57,7 @@ async def _run_office_conversion(
         cache_service.put_cached(src_hash, "office_to_pdf", result, {"filename": filename})
         task_service.complete_task(task_id, {"pdf_size_bytes": len(result)})
     except Exception as e:
-        task_service.fail_task(task_id, str(e))
+        task_service.fail_task(task_id, task_service.failure_reason(e))
 
 
 @router.post("/convert/from-office", dependencies=[Depends(require_auth)])

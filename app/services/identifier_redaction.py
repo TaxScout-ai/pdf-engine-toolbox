@@ -19,6 +19,9 @@ Before anything is returned the result is checked: every page's text layer
 is searched again, and every page that needed OCR is OCRed again. If an
 identifier is still readable anywhere, the redaction fails — a partial result
 is never returned.
+
+``mask_account_numbers`` (TAX-15142) also hides every number of seven or more
+digits, whole: a copy for a person who only has to see what the paper is.
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ import math
 import re
 import threading
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable
 
 import fitz
@@ -44,7 +47,8 @@ _SSN = re.compile(_NOT_AFTER_NUMBER + r"(\d{3})([- ])(\d{2})\2(\d{4})(?![\d-])")
 # 12-3456789: an EIN.
 _EIN = re.compile(_NOT_AFTER_NUMBER + r"(\d{2})-(\d{7})(?![\d-])")
 # Nine bare digits shortly after a label naming an identifier. Unlabeled runs
-# (routing and account numbers) are not identifiers and stay readable.
+# (routing and account numbers) are not identifiers and stay readable, unless the
+# caller asks for ``mask_account_numbers`` (``find_accounts``).
 _LABELED_BARE = re.compile(
     r"\b(?:SSN|TIN|EIN|FEIN|ITIN|social\s+security(?:\s+number)?|"
     r"(?:taxpayer|employer|payer'?s?|recipient'?s?|borrower'?s?|student'?s?)\s+"
@@ -64,6 +68,10 @@ _MIN_AVG_TOKEN_LEN = 3.0
 # text layer does not carry (a scanner app's text layer over a photo), so it is
 # OCRed too.
 _IMAGE_COVERAGE_FOR_OCR = 0.5
+# With ``mask_account_numbers`` a page with a smaller picture is read as well: a
+# bank statement prints its checks, account and routing numbers included, as
+# pictures of about 3% of the page each (TAX-15142). Under 1% is a logo.
+_IMAGE_COVERAGE_FOR_ACCOUNTS = 0.01
 
 
 # The black boxes this module drew, per page, while the check pass reads the
@@ -87,7 +95,7 @@ class Word:
 @dataclass(frozen=True)
 class Found:
     page: int
-    kind: str  # "ssn" | "ein" | "tin"
+    kind: str  # "ssn" | "ein" | "tin" | "reference" | "account"
     last4: str
     source: str  # "text_layer" | "ocr"
     # The boxes to black out: everything of the identifier but its last four
@@ -95,6 +103,12 @@ class Found:
     # for the text layer, shown points for OCR (TAX-13087). ``_drawn_box``
     # turns one into the box drawn on the page.
     rects: tuple[fitz.Rect, ...]
+    # The whole number, for the check pass of ``mask_account_numbers`` only:
+    # never returned, logged or printed.
+    digits: str = field(default="", repr=False, compare=False)
+    # Text-layer print with no picture under it: a low box is enough, since the
+    # characters it touches are removed from the page, not only covered.
+    slim: bool = field(default=False, compare=False)
 
 
 def _drawn_box(found: Found, rect: fitz.Rect, page: fitz.Page) -> fitz.Rect:
@@ -107,6 +121,9 @@ def _drawn_box(found: Found, rect: fitz.Rect, page: fitz.Page) -> fitz.Rect:
     to text). A page with no /Rotate keeps its box exactly: a transform,
     even the identity, rounds the corners to single precision.
     """
+    if found.slim and rect.width >= rect.height:
+        # Print under a taller box loses the letters of the lines above and below.
+        return rect + (0, 0.25 * rect.height, 0, -0.25 * rect.height)
     box = rect + (0, -2, 0, 2)
     if found.source == "ocr" and page.rotation:
         return box * page.derotation_matrix
@@ -281,7 +298,15 @@ def _is_reference(normalized: str, start: int) -> bool:
     return any(c.isalpha() and c not in _CONFUSABLE for c in m.group(1))
 
 
-def reference_runs(words: list[Word], page_index: int, page: fitz.Page | None) -> list[Found]:
+def _is_comb(digits_text: str) -> bool:
+    """Four or more groups of one or two digits: a field read box by box."""
+    groups = re.findall(r"\d+", digits_text)
+    return len(groups) >= 4 and max(len(g) for g in groups) <= 2
+
+
+def reference_runs(
+    words: list[Word], page_index: int, page: fitz.Page | None, accounts: bool = False
+) -> list[Found]:
     """Suspect runs that belong to a lettered reference number, as boxes to black
     out WHOLE — last four digits included (TAX-9096).
 
@@ -291,6 +316,10 @@ def reference_runs(words: list[Word], page_index: int, page: fitz.Page | None) -
     OCR reading it cannot be proven not to be one, so none of its digits
     reach the model: the run is masked, not trusted. Bare suspect runs
     ("123-45-678") still refuse.
+
+    With ``accounts`` (TAX-15142) a bare suspect run is masked whole the same
+    way, as an account number. A comb field still refuses: a box OCR missed has
+    no word to cover.
     """
     found: list[Found] = []
     for line in _search_groups(words, True):
@@ -302,8 +331,9 @@ def reference_runs(words: list[Word], page_index: int, page: fitz.Page | None) -
             text += w.text
             spans.append((start, len(text), w))
         normalized = normalize_confusions(text)
-        for start, end, _digits in _suspect_spans(normalized):
-            if not _is_reference(normalized, start):
+        for start, end, digits in _suspect_spans(normalized):
+            reference = _is_reference(normalized, start)
+            if not reference and (not accounts or _is_comb(normalized[start:end])):
                 continue
             rects = []
             for s, e, w in spans:
@@ -319,7 +349,8 @@ def reference_runs(words: list[Word], page_index: int, page: fitz.Page | None) -
                 rects.append(fitz.Rect(rect.x0 - pad, rect.y0 - rise,
                                        rect.x1 + pad, rect.y1 + rise))
             if rects:
-                found.append(Found(page_index, "reference", "", "ocr", tuple(rects)))
+                found.append(Found(page_index, "reference" if reference else "account", "",
+                                   "ocr", tuple(rects), digits))
     return found
 
 
@@ -339,12 +370,17 @@ def _suspect_touches(words: list[Word], boxes: list[fitz.Rect]) -> bool:
     return False
 
 
-def bare_suspect_runs(words: list[Word]) -> list[str]:
-    """Suspect runs on a page that are not part of a lettered reference number."""
+def bare_suspect_runs(words: list[Word], accounts: bool = False) -> list[str]:
+    """Suspect runs on a page that are not part of a lettered reference number.
+
+    With ``accounts`` only those ``reference_runs`` cannot mask: comb fields.
+    """
     out = []
     for group in _search_groups(words, True):
         normalized = normalize_confusions(" ".join(w.text for w in group))
-        out.extend(d for s, _, d in _suspect_spans(normalized) if not _is_reference(normalized, s))
+        out.extend(d for s, e, d in _suspect_spans(normalized)
+                   if not _is_reference(normalized, s)
+                   and (not accounts or _is_comb(normalized[s:e])))
     return out
 
 
@@ -503,12 +539,14 @@ def _part_rect(word: Word, lo: int, hi: int, page: fitz.Page | None, source: str
 
 def find_identifiers(
     page_index: int, words: list[Word], source: str, page: fitz.Page | None = None,
-    exact: bool = False,
+    exact: bool = False, accounts: bool = False,
 ) -> list[Found]:
     """Locate identifiers in a page's words, spanning word boundaries.
 
     `page` lets the boxes to redact be located exactly (text layer) or on the
-    page image (OCR lines).
+    page image (OCR lines). With ``accounts`` nine digits OCR read in a row with
+    neither an identifier's dashes nor its label are hidden whole: a routing
+    number looks the same (TAX-15142).
     """
     found: list[Found] = []
     ocr = source == "ocr"
@@ -522,7 +560,9 @@ def find_identifiers(
             text += w.text
             spans.append((start, len(text), w))
         for start, end, kind, digits in _matches(text, ocr, exact):
-            cut = _prefix_end(normalize_confusions(text) if ocr else text, start, end)
+            whole = accounts and ocr and kind == "tin"
+            cut = end if whole else _prefix_end(
+                normalize_confusions(text) if ocr else text, start, end)
             rects = []
             for s, e, w in spans:
                 lo, hi = max(start, s), min(cut, e)
@@ -544,7 +584,8 @@ def find_identifiers(
                                      rect.y1 + rise)
                 rects.append(rect)
             if rects:
-                found.append(Found(page_index, kind, digits[-4:], source, tuple(rects)))
+                found.append(Found(page_index, "account" if whole else kind,
+                                   "" if whole else digits[-4:], source, tuple(rects), digits))
     return found
 
 
@@ -581,8 +622,230 @@ def _join_digit_lines(groups: list[list[Word]]) -> list[list[Word]]:
     return groups + joined
 
 
-def text_layer_words(page: fitz.Page) -> list[Word]:
-    return [Word(w[4], fitz.Rect(w[:4])) for w in page.get_text("words")]
+# ---------------------------------------------------------------------------
+# Account and routing numbers (TAX-15142)
+# ---------------------------------------------------------------------------
+
+_ACCOUNT_DIGITS = 7
+# Digit groups joined by one separator, or by a dash with a space on either
+# side. Leaders and double separators do not join, unlike ``_DIGIT_RUN``.
+_ACCOUNT_RUN = re.compile(
+    r"\d(?:(?:[ \u00a0]?[-\u2010-\u2015\u2212][ \u00a0]?|[ \u00a0./_,\u00b7\u2022])?\d)*"
+)
+_DASH_END = re.compile(r"[-\u2010-\u2015\u2212]$")
+_DAY = r"(?:0?[1-9]|[12]\d|3[01])"
+_YEAR = r"(?:19|20)\d{2}"
+_DATE = (
+    rf"(?:{_DAY}/{_DAY}(?:/(?:{_YEAR}|\d\d))?|{_DAY}/{_YEAR}|{_DAY}-{_DAY}-{_YEAR}"
+    rf"|{_DAY}\.{_DAY}\.{_YEAR}|{_YEAR}-{_DAY}-{_DAY}|{_YEAR}/{_DAY}/{_DAY})"
+)
+# What stays readable. ``_NOT_IDENTIFIER`` is not used here because it also
+# exempts parts of account numbers: any 5-4 group as a ZIP+4, "12/34/5678" as a
+# date, "021-000-0210" as a phone, and a shape cut out of a longer number
+# ("0001-234-567-8901"). Here a shape must stand alone, and be a real date, a
+# phone with a valid area code and exchange, a ZIP+4 after its state, or an
+# amount with no leading zero and at most eight digits when it has no thousands
+# separators. "ID" is left out of the states: it is a label far more often.
+_NOT_ACCOUNT = re.compile(
+    r"(?<!\d)(?<!\d[-./,])(?:"
+    r"(?:\$ ?)?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d{1,4})?"
+    r"|\$ ?(?:0|[1-9]\d{0,7})(?:\.\d{2})?"
+    r"|(?:0|[1-9]\d{0,7})\.\d{2}"
+    rf"|{_DATE}(?: ?[-\u2013\u2014] ?{_DATE})?"
+    r"|(?:\+?1[-. ])?(?:\([2-9]\d{2}\) ?[2-9]\d{2}[-.]\d{4}"
+    r"|[2-9]\d{2}-[2-9]\d{2}-\d{4}|[2-9]\d{2}\.[2-9]\d{2}\.\d{4})"
+    r"|\b(?:A[AEKLPRSZ]|C[AOT]|D[CE]|FL|G[AU]|HI|I[ALN]|K[SY]|LA|M[ADEINOPST]|N[CDEHJMVY]"
+    r"|O[HKR]|P[AR]|RI|S[CD]|T[NX]|UT|V[AIT]|W[AIVY])[ ,.]{1,2}\d{5}-\d{4}"
+    r")(?![-./,]?\d)"
+)
+# Years and the numbers of common tax forms: a run made only of these
+# ("2024 2025", "2025 1099") says what the paper is.
+_YEAR_OR_FORM = re.compile(r"19[5-9]\d|20[0-4]\d|10(?:40|41|65|95|98|99)|1120|5498")
+# An identifier with its dashes and no digit joined to it but by a space.
+_DASHED_ID = re.compile(r"(?<!\d)(?<!\d[-./_,])\d+(?:-\d+)+(?![-./_,]?\d)")
+
+
+def _account_spans(text: str) -> Iterable[tuple[int, int, str]]:
+    """(start, end, digits) of the numbers of seven or more digits in a line.
+
+    Labelled or not: a label rule misses check MICR lines, table columns and
+    values printed under their label. When in doubt the number is masked; the
+    shapes of ``_NOT_ACCOUNT`` stay.
+    """
+    shown = _NOT_ACCOUNT.sub(lambda m: "x" * len(m.group(0)), text)
+    for m in _ACCOUNT_RUN.finditer(shown):
+        groups = re.findall(r"\d+", m.group(0))
+        digits = "".join(groups)
+        if len(digits) >= _ACCOUNT_DIGITS and not all(map(_YEAR_OR_FORM.fullmatch, groups)):
+            yield m.start(), m.end(), digits
+
+
+def _line_text(line: list[Word]) -> tuple[str, list[tuple[int, int, Word]]]:
+    """A line's text and each word's place in it, with table columns kept apart.
+
+    A gap wider than the line is high separates two cells: it is written as a
+    line break, which joins no digits. So is the step to the next line of a
+    wrapped pair, unless the first line ends in a dash.
+    """
+    text, spans = "", []
+    for n, w in enumerate(line):
+        if n:
+            last = line[n - 1]
+            if (w.rect.y0 + w.rect.y1) / 2 > last.rect.y1:
+                joined = _DASH_END.search(last.text)
+            else:
+                joined = w.rect.x0 - last.rect.x1 <= max(w.rect.height, last.rect.height)
+            text += " " if joined else "\n"
+        spans.append((len(text), len(text) + len(w.text), w))
+        text += w.text
+    return text, spans
+
+
+def find_accounts(
+    page_index: int, words: list[Word], source: str, page: fitz.Page | None,
+    identifiers: Iterable[Found] = (),
+) -> list[Found]:
+    """Numbers of seven or more digits, as boxes to black out whole (TAX-15142).
+
+    ``identifiers`` (those found in the same words) keep their last four
+    digits; digits joined to one of them are hidden.
+    """
+    ocr = source == "ocr"
+    # Lines are read as shown: the text layer of a page with /Rotate, and print
+    # running up or down the page, are turned first, or every group of a
+    # spaced number would be a line of its own.
+    turn = page.rotation_matrix if page is not None and page.rotation and not ocr else None
+    level: list[Word] = []
+    upright: list[Word] = []
+    origin: dict[int, tuple[Word, bool]] = {}
+    for w in words:
+        r = w.rect if turn is None else w.rect * turn
+        tall = len(w.text) >= 3 and r.height > 1.1 * r.width
+        view = Word(w.text, fitz.Rect(r.y0, r.x0, r.y1, r.x1) if tall else r, w.kind)
+        (upright if tall else level).append(view)
+        origin[id(view)] = (w, tall)
+
+    found: list[Found] = []
+    for line in [*_search_groups(level, True), *_search_groups(upright, True)]:
+        printed, spans = _line_text(line)
+        text = normalize_confusions(printed) if ocr else printed
+
+        def boxes(start: int, end: int) -> list[fitz.Rect]:
+            rects = []
+            for s, e, view in spans:
+                lo, hi = max(start, s), min(end, e)
+                if lo >= hi or not any(c.isdigit() for c in text[lo:hi]):
+                    continue
+                w, tall = origin[id(view)]
+                rect = fitz.Rect(w.rect) if tall else _part_rect(w, lo - s, hi - s, page, source)
+                if ocr:
+                    # OCR boxes are estimates: widen all around, as for a reference.
+                    pad, rise = max(1.5, 0.3 * rect.height), 0.15 * rect.height
+                    rect = rect + (-pad, -rise, pad, rise)
+                rects.append(rect)
+            return rects
+
+        kept = []
+        for start, end, _, digits in _matches(printed.replace("\n", " "), ocr):
+            # Only one that was really found: its own boxes hide its prefix.
+            here = [origin[id(v)][0].rect for s, e, v in spans if s < end and start < e]
+            if any(f.last4 == digits[-4:] and any(r.intersects(h) for r in f.rects for h in here)
+                   for f in identifiers):
+                kept.append((start, end))
+        searched = text
+        for start, end in kept:
+            dashed = _DASHED_ID.match(text, start)
+            if dashed and dashed.end() == end:
+                searched = searched[:start] + "x" * (end - start) + searched[end:]
+        for start, end, digits in _account_spans(searched):
+            rects, at = [], start
+            for s, e in sorted(kept):
+                if s < end and at < e:
+                    rects += boxes(at, s)
+                    at = max(at, e)
+            rects += boxes(at, end)
+            if rects:
+                found.append(Found(page_index, "account", "", source, tuple(rects), digits))
+    return _merged(found)
+
+
+def _merged(hits: list[Found]) -> list[Found]:
+    """One entry for a number read as a word, in its line and in a wrapped pair."""
+    out: list[Found] = []
+    for hit in hits:
+        for n, f in enumerate(out):
+            if (hit.digits in f.digits or f.digits in hit.digits) and any(
+                a.intersects(b) for a in f.rects for b in hit.rects
+            ):
+                out[n] = replace(f, rects=f.rects + hit.rects,
+                                 digits=max(f.digits, hit.digits, key=len))
+                break
+        else:
+            out.append(hit)
+    return out
+
+
+def _around_boxes(words: list[Word], boxes: list[fitz.Rect]) -> list[Word]:
+    """The words of a redacted page with our black boxes put back between them.
+
+    What stood on both sides of a box must not read as one number. A box no
+    digits are left under becomes a mark; a recognized line that runs into a
+    box is broken at its spaces, since one of them may be the box.
+    """
+    def empty(box: fitz.Rect) -> bool:
+        return not any(
+            any(c.isdigit() for c in w.text)
+            and box.contains(fitz.Point((w.rect.x0 + w.rect.x1) / 2, (w.rect.y0 + w.rect.y1) / 2))
+            for w in words if w.kind == "word"
+        )
+
+    out = [
+        replace(w, text=re.sub(r"\s", "\n", w.text))
+        if w.kind == "line" and any(w.rect.intersects(b) for b in boxes) else w
+        for w in words
+    ]
+    return out + [Word("\u25a0", fitz.Rect(b)) for b in boxes if empty(b)]
+
+
+def _accounts_left(
+    page_index: int, words: list[Word], source: str, page: fitz.Page, found: list[Found]
+) -> list[Found]:
+    """Numbers still readable on a redacted page; ``found`` is what was masked there.
+
+    Two searches: any number of seven or more digits, and the digits of every
+    masked number anywhere on a line, however they are spaced.
+    """
+    kept = [(f.last4, r) for f in found if f.last4 for r in f.rects]
+
+    def is_kept(w: Word) -> bool:
+        # The last four digits we left, or what the box edge left of them.
+        digits = re.sub(r"\D", "", w.text)
+        reach = min(w.rect.width, w.rect.height)
+        return bool(digits) and any(
+            last4.endswith(digits) and w.rect.intersects(r + (-reach, -reach, reach, reach))
+            for last4, r in kept
+        )
+
+    others = [Word(re.sub(r"\d", "x", w.text), w.rect, w.kind) if is_kept(w) else w for w in words]
+    boxes = [r for f in found for r in f.rects]
+    left = find_accounts(page_index, _around_boxes(others, boxes), source, page)
+    for line in _search_groups(words, True):
+        text = " ".join(w.text for w in line)
+        if source == "ocr":
+            text = normalize_confusions(text)
+        digits = re.sub(r"\D", "", _NOT_ACCOUNT.sub("", text))
+        left += [f for f in found if f.digits and f.digits in digits]
+    return left
+
+
+def text_layer_words(page: fitz.Page, outside: bool = False) -> list[Word]:
+    """The page's words; ``outside`` adds those past its visible edge, which a
+    viewer does not show but the file still holds (a cropped page)."""
+    whole = {
+        "clip": fitz.INFINITE_RECT(),
+        "flags": fitz.TEXTFLAGS_WORDS & ~fitz.TEXT_MEDIABOX_CLIP,
+    } if outside else {}
+    return [Word(w[4], fitz.Rect(w[:4])) for w in page.get_text("words", **whole)]
 
 
 def has_usable_text_layer(page: fitz.Page) -> bool:
@@ -603,6 +866,26 @@ def needs_ocr(page: fitz.Page) -> bool:
     for info in page.get_image_info():
         covered += abs(fitz.Rect(info["bbox"]) & page.rect)
     return covered / area >= _IMAGE_COVERAGE_FOR_OCR
+
+
+def _image_rects(page: fitz.Page) -> list[fitz.Rect]:
+    """The visible part of every picture on the page, in shown points."""
+    rects = [fitz.Rect(i["bbox"]) * page.rotation_matrix & page.rect
+             for i in page.get_image_info()]
+    return [r for r in rects if not r.is_empty]
+
+
+def _has_picture(page: fitz.Page) -> bool:
+    """A picture large enough to print a number the text layer does not carry."""
+    covered = sum(abs(r) for r in _image_rects(page))
+    return covered >= _IMAGE_COVERAGE_FOR_ACCOUNTS * abs(page.rect)
+
+
+def account_copy_needs_ocr(pdf_bytes: bytes) -> bool:
+    """Whether a copy without account numbers needs OCR: judged on the pages as
+    ``redact_identifiers`` will read them, a picture in a stamp included."""
+    doc = fitz.open(stream=_print_only(pdf_bytes), filetype="pdf")
+    return any(needs_ocr(page) or _has_picture(page) for page in doc)
 
 
 OcrWords = Callable[[bytes, list[int]], dict[int, list[Word]]]
@@ -1237,20 +1520,59 @@ def _fit_image_pages(pdf: bytes) -> bytes:
     return out.tobytes()
 
 
-def _scan(doc: fitz.Document, pdf_bytes: bytes, ocr: OcrWords) -> tuple[list[Found], list[int]]:
+def _print_only(pdf_bytes: bytes) -> bytes:
+    """The same pages with nothing in the file but what is printed on them.
+
+    A number also lives in a form field, a sticky note, the metadata, an
+    attachment, a link, a bookmark or a script, where no box reaches it
+    (TAX-15142). Fields and annotations become print, searched like the rest;
+    then only the pages' own content is copied to a new document, so whatever
+    else the document carries stays behind without being listed here. Notes in
+    a page's own drawing code (alternate text of a figure) are not print and
+    are copied with it. A layer that was off is print here, and searched.
+    """
+    source = fitz.open(stream=pdf_bytes, filetype="pdf")
+    if source.is_encrypted:
+        # Copying would answer with unreadable pages as if they were clean.
+        raise ValueError("document closed or encrypted")
+    source.bake()
+    doc = fitz.open()
+    doc.insert_pdf(source, links=False, annots=False, widgets=False)
+    # Images and drawings bring their own metadata along with the page, and
+    # layers their names.
+    for xref in range(1, doc.xref_length()):
+        if doc.xref_get_key(xref, "Type")[1] == "/OCG":
+            doc.xref_set_key(xref, "Name", "()")
+        for key in ("Metadata", "PieceInfo"):
+            if doc.xref_get_key(xref, key)[0] != "null":
+                doc.xref_set_key(xref, key, "null")
+    return doc.tobytes(garbage=4, deflate=True)
+
+
+def _scan(
+    doc: fitz.Document, pdf_bytes: bytes, ocr: OcrWords, accounts: bool = False
+) -> tuple[list[Found], list[int]]:
     found: list[Found] = []
     ocr_pages: list[int] = []
     for i, page in enumerate(doc):
-        found.extend(find_identifiers(i, text_layer_words(page), "text_layer", page))
-        if needs_ocr(page):
+        words = text_layer_words(page, outside=accounts)
+        identifiers = find_identifiers(i, words, "text_layer", page)
+        found.extend(identifiers)
+        if accounts:
+            found.extend(find_accounts(i, words, "text_layer", page, identifiers))
+        if needs_ocr(page) or (accounts and _has_picture(page)):
             ocr_pages.append(i)
     if ocr_pages:
         suspect: dict[int, list[str]] = {}
         for i, words in ocr(pdf_bytes, ocr_pages).items():
-            if bare := bare_suspect_runs(words):
+            if bare := bare_suspect_runs(words, accounts):
                 suspect.setdefault(i, []).extend(bare)
-            found.extend(reference_runs(words, i, doc[i]))
-            for hit in find_identifiers(i, words, "ocr", doc[i]):
+            masked = reference_runs(words, i, doc[i], accounts)
+            identifiers = find_identifiers(i, words, "ocr", doc[i], accounts=accounts)
+            if accounts:
+                masked = _merged(masked + find_accounts(i, words, "ocr", doc[i], identifiers))
+            found.extend(masked)
+            for hit in identifiers:
                 # A word and its recognized line can both carry the identifier;
                 # both boxes are redacted, reported once.
                 twin = next(
@@ -1263,10 +1585,7 @@ def _scan(doc: fitz.Document, pdf_bytes: bytes, ocr: OcrWords) -> tuple[list[Fou
                 if twin is None:
                     found.append(hit)
                 else:
-                    found[found.index(twin)] = Found(
-                        twin.page, twin.kind, twin.last4, twin.source,
-                        twin.rects + hit.rects,
-                    )
+                    found[found.index(twin)] = replace(twin, rects=twin.rects + hit.rects)
         if suspect:
             # Seven or more digits read in a row that are not an identifier
             # may be a misread one; the model must not see it either way.
@@ -1277,11 +1596,88 @@ def _scan(doc: fitz.Document, pdf_bytes: bytes, ocr: OcrWords) -> tuple[list[Fou
     return found, ocr_pages
 
 
+def _half_turned(rect: fitz.Rect, page: fitz.Page) -> fitz.Rect:
+    """A shown box on the same page shown the other way up; its own inverse."""
+    w, h = page.rect.width, page.rect.height
+    return fitz.Rect(w - rect.x1, h - rect.y1, w - rect.x0, h - rect.y0)
+
+
+def _mask_upside_down(
+    pdf_bytes: bytes, pages: list[int], small: set[int], found: list[Found], ocr: OcrWords
+) -> tuple[bytes, list[Found]]:
+    """The masked copy read again the other way up, and what that added.
+
+    OCR turns an upside-down line itself, but in a font it does not know, such
+    as the number line of a check, it guesses wrong and reads letters: a check
+    picture on a page shown upside down kept its account number (TAX-15142).
+    ``found`` is what is masked already, ``small`` the pages searched only in
+    their pictures. The last reading must find nothing, so a page that needs
+    no box is read once and one that does is read again as the check.
+    """
+    added: list[Found] = []
+    for _ in range(2):
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        turned = fitz.open(stream=pdf_bytes, filetype="pdf")
+        for page in turned:
+            page.set_rotation((page.rotation + 180) % 360)
+        # Every box drawn so far, in the frame of the page as turned.
+        masked: dict[int, list[Found]] = {}
+        fills: dict[int, list[fitz.Rect]] = {}
+        for f in found + added:
+            page = doc[f.page]
+            shown = f.rects if f.source == "ocr" else [r * page.rotation_matrix for r in f.rects]
+            masked.setdefault(f.page, []).append(
+                replace(f, rects=tuple(_half_turned(r, page) for r in shown)))
+            fills.setdefault(f.page, []).extend(
+                _half_turned(_drawn_box(f, r, page) * page.rotation_matrix, page)
+                for r in f.rects)
+        token = _OWN_FILLS.set(fills)
+        try:
+            read = ocr(turned.tobytes(), pages)
+        finally:
+            _OWN_FILLS.reset(token)
+
+        hits: list[Found] = []
+        for i, words in read.items():
+            page = turned[i]
+            if i in small:
+                pictures = _image_rects(page)
+                words = [w for w in words if any(w.rect.intersects(r) for r in pictures)]
+            here = masked.get(i, [])
+            around = _around_boxes(words, [r for f in here for r in f.rects])
+            if bare_suspect_runs(around, accounts=True):
+                raise RedactionIncompleteError(
+                    f"page(s) [{i}] contain digit runs that may be a misread "
+                    "identifier; identifiers there cannot be ruled out"
+                )
+            hits += _accounts_left(i, words, "ocr", page, here)
+            hits += find_identifiers(i, around, "ocr", page, exact=True, accounts=True)
+        if not hits:
+            return pdf_bytes, added
+        if added:
+            break
+        added = [
+            replace(f, rects=tuple(_half_turned(r, turned[f.page]) for r in f.rects))
+            for f in hits
+        ]
+        for f in added:
+            for rect in f.rects:
+                doc[f.page].add_redact_annot(_drawn_box(f, rect, doc[f.page]), fill=(0, 0, 0))
+        for i in {f.page for f in added}:
+            doc[i].apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
+        pdf_bytes = doc.tobytes(garbage=4, deflate=True)
+    raise RedactionIncompleteError(
+        f"{len(hits)} identifier(s) still readable after redaction on page(s) "
+        f"{sorted({f.page for f in hits})}"
+    )
+
+
 def redact_identifiers(
     data: bytes,
     media_type: str = "application/pdf",
     ocr: OcrWords = ocr_words,
     detect_client_hidden: bool = True,
+    mask_account_numbers: bool = False,
 ) -> dict:
     """Redact every identifier and prove none is left.
 
@@ -1291,23 +1687,48 @@ def redact_identifiers(
     list areas the client blacked out before upload and how many pages were
     read for them (TAX-12809, TAX-12976, see client_hidden_regions.py).
     ``detect_client_hidden=False`` skips that detection (TAX-12976).
+    ``mask_account_numbers`` also hides every number of seven or more digits
+    (kind "account", no last four), and proves that too; the copy then holds
+    page print only, no fields, notes, links, attachments or metadata (TAX-15142).
     Raises RedactionIncompleteError when the check finds an identifier after redaction.
     """
     pdf_bytes = _as_pdf(data, media_type)
+    if mask_account_numbers:
+        pdf_bytes = _print_only(pdf_bytes)
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     read: dict[int, list[Word]] = {}
+    # Pages read only for their small pictures: the print around those is in the
+    # text layer and is searched there.
+    pictures = {
+        i: _image_rects(page) for i, page in enumerate(doc) if not needs_ocr(page)
+    } if mask_account_numbers else {}
+
+    def in_pictures(words: dict[int, list[Word]]) -> dict[int, list[Word]]:
+        return {
+            i: [w for w in ws if any(w.rect.intersects(r) for r in pictures[i])]
+            if i in pictures else ws
+            for i, ws in words.items()
+        }
 
     def ocr_and_keep(pdf: bytes, pages: list[int]) -> dict[int, list[Word]]:
         # The scan's own OCR words also serve the client-fill labels: no
         # second OCR pass.
         words = ocr(pdf, pages)
         read.update(words)
-        return words
+        return in_pictures(words)
 
-    found, ocr_pages = _scan(doc, pdf_bytes, ocr_and_keep)
+    found, ocr_pages = _scan(doc, pdf_bytes, ocr_and_keep, mask_account_numbers)
     # Before any box of ours is drawn, so our own fills are never counted.
     hidden = client_hidden_report(doc, read, detect=detect_client_hidden)
 
+    found = [
+        replace(f, slim=True)
+        if f.source == "text_layer" and f.page in pictures and not any(
+            (r * doc[f.page].rotation_matrix).intersects(p)
+            for r in f.rects for p in pictures[f.page]
+        ) else f
+        for f in found
+    ]
     for f in found:
         for rect in f.rects:
             doc[f.page].add_redact_annot(_drawn_box(f, rect, doc[f.page]), fill=(0, 0, 0))
@@ -1324,9 +1745,36 @@ def redact_identifiers(
     check_doc = fitz.open(stream=redacted, filetype="pdf")
     remaining: list[Found] = []
     suspect_left: list[int] = []
+
+    def without_accounts(i: int, words: list[Word], source: str) -> list[Word]:
+        # Any account number left is added to ``remaining``. The words that go
+        # on to the identifier search are kept apart where one was masked: two
+        # short numbers beside it must not add up to an identifier.
+        if not mask_account_numbers:
+            return words
+        here = [f for f in found if (f.page, f.source) == (i, source)]
+        remaining.extend(_accounts_left(i, words, source, check_doc[i], here))
+        return _around_boxes(words, [r for f in here if f.kind == "account" for r in f.rects])
+
     for i, page in enumerate(check_doc):
-        remaining.extend(find_identifiers(i, text_layer_words(page), "text_layer", page))
-    boxed = {f.page for f in found}
+        words = text_layer_words(page, outside=mask_account_numbers)
+        # A low box on slanted print may miss its first or last digits.
+        slim = [r for f in found if f.slim and f.page == i for r in f.rects]
+        remaining.extend(
+            Found(i, "account", "", "text_layer", (w.rect,)) for w in words
+            if any(c.isdigit() for c in w.text)
+            and any(r.contains((w.rect.tl + w.rect.br) / 2) for r in slim)
+        )
+        words = without_accounts(i, words, "text_layer")
+        remaining.extend(find_identifiers(i, words, "text_layer", page))
+    # On a page read only for its pictures, a box clear of them changed nothing
+    # that was read.
+    boxed = {
+        f.page for f in found if f.page not in pictures or any(
+            (_drawn_box(f, r, doc[f.page]) * doc[f.page].rotation_matrix).intersects(p)
+            for r in f.rects for p in pictures[f.page]
+        )
+    }
     check_pages = [i for i in ocr_pages if i in boxed]
     if check_pages:
         # The unread-print test of the check pass knows our own black boxes
@@ -1343,14 +1791,16 @@ def redact_identifiers(
             fills.setdefault(f.page, []).extend(drawn)
         token = _OWN_FILLS.set(fills)
         try:
-            check = ocr(redacted, check_pages)
+            check = in_pictures(ocr(redacted, check_pages))
         finally:
             _OWN_FILLS.reset(token)
         for i, words in check.items():
             # Exact shapes only: once a prefix is masked, the kept last four
             # sit next to whatever was left of it, and a longer first group
             # there ("2024 12" + last four) is not a readable identifier.
-            remaining.extend(find_identifiers(i, words, "ocr", exact=True))
+            remaining.extend(
+                find_identifiers(i, without_accounts(i, words, "ocr"), "ocr", exact=True)
+            )
             # A reference number masked whole must not be readable in the
             # output: no near-identifier run may touch one of its boxes. (Other
             # print was judged on the first reading; a second reading of an
@@ -1368,6 +1818,9 @@ def redact_identifiers(
         raise RedactionIncompleteError(
             f"{len(remaining)} identifier(s) still readable after redaction on page(s) {pages}"
         )
+    if mask_account_numbers and ocr_pages:
+        redacted, more = _mask_upside_down(redacted, ocr_pages, set(pictures), found, ocr)
+        found += more
 
     return {
         "pdf_bytes": redacted,

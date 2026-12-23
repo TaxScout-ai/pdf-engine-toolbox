@@ -216,6 +216,18 @@ class RedactIdentifiersRequest(BaseModel):
             "regions are [] and no page is counted as checked."
         ),
     )
+    mask_account_numbers: bool = Field(
+        default=False,
+        description=(
+            "TAX-15142: also hide bank account and routing numbers: every number "
+            "of seven or more digits, labelled or not, whole (kind `account`, "
+            "empty `last4`). Amounts, dates, years, phone numbers and a ZIP+4 "
+            "after its state stay readable. The copy holds page print only: form "
+            "fields are flattened; notes, links, bookmarks, attachments and "
+            "metadata are dropped. For a person who only has to see what the "
+            "paper is; it hides more than account numbers."
+        ),
+    )
 
 
 class DetectPiiRequest(BaseModel):

@@ -25,6 +25,9 @@ def capabilities() -> list[str]:
     * ``identifier-redaction:text-fallback`` — /redact/identifiers takes
       ``text_fallback`` and answers a refused document with its masked text
       (TAX-9543).
+    * ``identifier-redaction:account-numbers`` — /redact/identifiers takes
+      ``mask_account_numbers`` and also hides every number of seven or more
+      digits (TAX-15142). An engine without it ignores the field.
     * ``orientation:rapid-ocr`` — /transform/orientation judges pages from
       RapidOCR text lines (TAX-6995), not the PaddleX classifier.
     * ``tables:rapid-table`` — /text/tables reads page images with RapidTable
@@ -34,6 +37,7 @@ def capabilities() -> list[str]:
         "ocr-queue:persistent",
         "identifier-redaction:rapid-ocr",
         "identifier-redaction:text-fallback",
+        "identifier-redaction:account-numbers",
         "orientation:rapid-ocr",
         "tables:rapid-table",
     ]

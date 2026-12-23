@@ -93,14 +93,25 @@ def _text_fallback_payload(
     }
 
 
-def _cache_params(media_type: str, detect_client_hidden: bool) -> dict:
+def _cache_params(
+    media_type: str, detect_client_hidden: bool, mask_account_numbers: bool = False
+) -> dict:
     # TAX-12976: a result computed without the client-fill detection must
     # never answer a request that asked for it, nor the reverse. The default
     # keeps the key it had, so results cached before stay valid.
     params: dict = {"media_type": media_type}
     if not detect_client_hidden:
         params["detect_client_hidden"] = False
+    # TAX-15142: a copy that still shows account numbers must never answer a
+    # request that asked for them hidden.
+    if mask_account_numbers:
+        params["mask_account_numbers"] = True
     return params
+
+
+def _account_option(mask_account_numbers: bool) -> dict:
+    """The option only when asked for: without it every call is as it was."""
+    return {"mask_account_numbers": True} if mask_account_numbers else {}
 
 
 # TAX-12419: a redaction that needs OCR runs for minutes, and its result is
@@ -112,17 +123,20 @@ def _cache_params(media_type: str, detect_client_hidden: bool) -> dict:
 # same bytes and the same answer kind is still pending or processing, a POST
 # gets that task's id and starts nothing.
 _inflight_lock = threading.Lock()
-_InflightKey = tuple[str, str, bool, bool]
+_InflightKey = tuple[str | bool, ...]
 _inflight: dict[_InflightKey, str] = {}
 
 
 def _inflight_key(
-    source_hash: str, media_type: str, text_fallback: bool, detect_client_hidden: bool = True
+    source_hash: str, media_type: str, text_fallback: bool, detect_client_hidden: bool = True,
+    mask_account_numbers: bool = False,
 ) -> _InflightKey:
     # The answer kind is part of the key: a caller that did not ask for the
     # masked-text fallback must never receive it in place of a refusal, and
-    # one that asked for the client-fill detection must get it (TAX-12976).
-    return (source_hash, media_type, bool(text_fallback), bool(detect_client_hidden))
+    # one that asked for the client-fill detection must get it (TAX-12976), as
+    # one that asked for account numbers hidden (TAX-15142).
+    key = (source_hash, media_type, bool(text_fallback), bool(detect_client_hidden))
+    return (*key, True) if mask_account_numbers else key
 
 
 def _running_task_for(key: _InflightKey) -> str | None:
@@ -154,15 +168,19 @@ def _run_identifier_redaction(
     source_hash: str,
     text_fallback: bool = False,
     detect_client_hidden: bool = True,
+    mask_account_numbers: bool = False,
 ):
     """Background worker: OCR is CPU-bound for minutes, so plain ``def``."""
     try:
         _redact_in_background(
-            task_id, data, media_type, source_hash, text_fallback, detect_client_hidden
+            task_id, data, media_type, source_hash, text_fallback, detect_client_hidden,
+            mask_account_numbers,
         )
     finally:
         _release_inflight(
-            _inflight_key(source_hash, media_type, text_fallback, detect_client_hidden), task_id
+            _inflight_key(source_hash, media_type, text_fallback, detect_client_hidden,
+                          mask_account_numbers),
+            task_id,
         )
 
 
@@ -173,14 +191,17 @@ def _redact_in_background(
     source_hash: str,
     text_fallback: bool,
     detect_client_hidden: bool = True,
+    mask_account_numbers: bool = False,
 ):
     task_service.set_processing(task_id)
     try:
         payload = _redaction_payload(identifier_redaction.redact_identifiers(
-            data, media_type, detect_client_hidden=detect_client_hidden
+            data, media_type, detect_client_hidden=detect_client_hidden,
+            **_account_option(mask_account_numbers),
         ))
         cache_service.put_cached(
-            source_hash, _OPERATION, payload, _cache_params(media_type, detect_client_hidden)
+            source_hash, _OPERATION, payload,
+            _cache_params(media_type, detect_client_hidden, mask_account_numbers),
         )
         task_service.complete_task(task_id, payload)
     except identifier_redaction.RedactionIncompleteError as e:
@@ -207,7 +228,8 @@ async def redact_identifiers(request: RedactIdentifiersRequest, background_tasks
     (a scan or a photo) is processed as a background task: poll /tasks/{id}.
     Results are cached by content hash, so the same bytes are redacted once.
     A document whose identifiers cannot all be removed is refused (422), never
-    returned partially redacted.
+    returned partially redacted. With ``mask_account_numbers`` the same holds for
+    every number of seven or more digits (TAX-15142).
     """
     try:
         data = base64.b64decode(request.content_base64, validate=True)
@@ -223,21 +245,24 @@ async def redact_identifiers(request: RedactIdentifiersRequest, background_tasks
             },
         )
     source_hash = cache_service.content_hash(data)
-    params = _cache_params(request.media_type, request.detect_client_hidden)
+    params = _cache_params(
+        request.media_type, request.detect_client_hidden, request.mask_account_numbers
+    )
     cached = cache_service.get_cached(source_hash, _OPERATION, params)
     if isinstance(cached, dict):
         return {"success": True, "data": cached, "processing_time_ms": 0.0}
 
     needs_ocr = request.media_type != "application/pdf" or any(
         identifier_redaction.needs_ocr(page) for page in pdf_service._open_pdf(data)
-    )
+    ) or (request.mask_account_numbers and identifier_redaction.account_copy_needs_ocr(data))
     if needs_ocr and request.text_layer_only:
         # The caller redacts text-layer documents only and sends the rest as
         # before; minutes of OCR it will not use are not started (TAX-4858 C).
         return {"success": True, "status": "needs_ocr"}
     if needs_ocr:
         key = _inflight_key(
-            source_hash, request.media_type, request.text_fallback, request.detect_client_hidden
+            source_hash, request.media_type, request.text_fallback, request.detect_client_hidden,
+            request.mask_account_numbers,
         )
         running = _running_task_for(key)
         if running is not None:
@@ -249,6 +274,7 @@ async def redact_identifiers(request: RedactIdentifiersRequest, background_tasks
         background_tasks.add_task(
             _run_identifier_redaction, task.id, data, request.media_type, source_hash,
             request.text_fallback, request.detect_client_hidden,
+            **_account_option(request.mask_account_numbers),
         )
         return {"success": True, "task_id": task.id, "status": "pending"}
 
@@ -257,6 +283,7 @@ async def redact_identifiers(request: RedactIdentifiersRequest, background_tasks
         result = identifier_redaction.redact_identifiers(
             data, request.media_type, ocr=lambda *_: {},
             detect_client_hidden=request.detect_client_hidden,
+            **_account_option(request.mask_account_numbers),
         )
     except identifier_redaction.RedactionIncompleteError as e:
         if request.text_fallback:

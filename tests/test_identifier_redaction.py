@@ -366,3 +366,452 @@ def test_check_pass_still_fails_closed_on_a_boxed_page(monkeypatch):
     with pytest.raises(ir.RedactionIncompleteError):
         ir.redact_identifiers(scan, ocr=ocr)
     assert calls == [[0], [0]]
+
+
+# --- mask_account_numbers (TAX-15142) ----------------------------------------
+# Invented numbers only.
+
+
+def _page_of(*lines) -> bytes:
+    """A digital page: each line is a string, or (x, text) cells of one row."""
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((72, 60), "Statement of accounts for the test household", fontsize=11)
+    for n, line in enumerate(lines):
+        for x, text in [(72, line)] if isinstance(line, str) else line:
+            page.insert_text((x, 100 + 30 * n), text, fontsize=11)
+    return doc.tobytes()
+
+
+def _scan_of(*lines) -> tuple[bytes, list[tuple[str, fitz.Rect]]]:
+    page = fitz.open(stream=_page_of(*lines), filetype="pdf")[0]
+    scan = fitz.open()
+    scan_page = scan.new_page(width=612, height=792)
+    scan_page.insert_image(scan_page.rect, stream=page.get_pixmap(dpi=150).tobytes("png"))
+    return scan.tobytes(), [(w[4], fitz.Rect(w[:4])) for w in page.get_text("words")]
+
+
+def _masked(data: bytes) -> tuple[str, dict]:
+    """The text left in the output PDF, spaces as one, and the result."""
+    result = ir.redact_identifiers(data, ocr=lambda *_: {}, mask_account_numbers=True)
+    text = fitz.open(stream=result["pdf_bytes"], filetype="pdf")[0].get_text()
+    return " ".join(text.split()), result
+
+
+@pytest.mark.parametrize(
+    ("line", "left"),
+    [
+        ("Account number: 4417200935 Routing 021000021", "Account number: Routing"),
+        ("Deposit slip 733104928865 end", "Deposit slip end"),
+        ("Card 0001 2345 6789 end", "Card end"),
+        ("Loan 12-3456-7890 end", "Loan end"),
+        ("Loan 1234 - 5678 end", "Loan - end"),
+        ("Savings XXXX1234567 end", "Savings XXXX end"),
+        ("Micr :021000021: 4417200< 0101", "Micr : : < 0101"),
+        # Shapes the identifier search skips, but an account number may have.
+        ("Ref 12345-6789 end", "Ref end"),
+        ("Ref 12/34/5678 end", "Ref end"),
+        ("Ref 021-000-0210 end", "Ref end"),
+        ("Ref 0001-234-567-8901 end", "Ref end"),
+        ("Ref 512-555-0100-1234 end", "Ref end"),
+        ("Ref 0012345.67 end", "Ref end"),
+        ("Ref 123456789012.01 end", "Ref end"),
+        ("Ref 1234567,890 end", "Ref end"),
+    ],
+)
+def test_account_numbers_are_masked_whole_in_a_text_layer(line, left):
+    text, result = _masked(_page_of(line))
+    assert text.removeprefix("Statement of accounts for the test household ") == left
+    assert {(r["kind"], r["last4"]) for r in result["redactions"]} == {("account", "")}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Total $1,234,567.89 fee 75250.00 paid 1234567.89 net (12,345,678)",
+        "Withdrawal 1,250,000.00- balance $ 9,876,543 cash $1234567",
+        "On 01/05 posted 12/31/2025 or 2025-12-31 or 12-31-2025 closed 12/2025",
+        "Period 01/01/2025-12/31/2025 and 01/01/25 - 12/31/25",
+        "Call (512) 555-0100 or 512-555-0100 or 512.555.0100 or 1-800-555-0100",
+        "Northwind Traders, Austin TX 78701-1234",
+        "Years 2023 2024 2025 and 2024-2025, 2025 Form 1099 2024 1040",
+        "Box 12 code 345 check 9921 last four XXXX-XXXX-1234",
+    ],
+)
+def test_other_numbers_stay_readable_with_account_masking(line):
+    text, result = _masked(_page_of(line))
+    assert text.endswith(line)
+    assert result["redactions"] == []
+
+
+def test_a_value_under_its_label_and_in_a_table_column_is_masked():
+    text, _ = _masked(_page_of(
+        [(72, "Date"), (150, "Account"), (260, "Amount"), (360, "Qty"), (420, "Year")],
+        [(72, "01/05/2025"), (150, "4417200935"), (260, "1,250.00"), (360, "12345"),
+         (420, "2025")],
+        [(72, "01/06/2025"), (150, "88120046"), (260, "310.75"), (360, "678"), (420, "2024")],
+    ))
+    assert text.endswith(
+        "Date Account Amount Qty Year 01/05/2025 1,250.00 12345 2025 01/06/2025 310.75 678 2024"
+    )
+
+
+def test_an_amount_one_space_from_an_account_number_is_not_swallowed():
+    text, _ = _masked(_page_of("Paid 01/05/2025 4417200935 1,250.00 0001 2345 6789 310.75 end"))
+    assert text.endswith("Paid 01/05/2025 1,250.00 310.75 end")
+
+
+def test_a_number_wrapped_after_a_dash_is_masked():
+    doc = fitz.open(stream=_page_of("Ends"), filetype="pdf")
+    doc[0].insert_text((72, 200), "Account 4417-2009-", fontsize=11)
+    doc[0].insert_text((72, 217), "35 is open", fontsize=11)
+    text, _ = _masked(doc.tobytes())
+    assert text.endswith("Account is open")
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+@pytest.mark.parametrize("print_turn", [0, 90])
+def test_a_spaced_number_is_masked_however_the_page_is_turned(rotation, print_turn):
+    doc = fitz.open(stream=_page_of("Ends"), filetype="pdf")
+    doc[0].insert_text((300, 400), "Acct 0001 2345 6789 open", fontsize=11, rotate=print_turn)
+    doc[0].set_rotation(rotation)
+    text, _ = _masked(doc.tobytes())
+    assert "Acct" in text and "open" in text
+    assert not re.search(r"\d", text)
+
+
+def test_identifiers_keep_their_last_four_beside_masked_accounts():
+    text, result = _masked(_page_of(
+        f"SSN {SSN} account 4417200935",
+        f"EIN {EIN} 4417200935",
+        # The kept last four stand next to other digits in the check pass.
+        f"Row 2024 12 {SSN} 2025 34",
+        f"{SSN} 912-34-5672 12345",
+    ))
+    assert "SSN 5678 account EIN 4567 Row 2024 12 5678 2025 34 5678 5672 12345" in text
+    assert [r["kind"] for r in result["redactions"]].count("account") == 2
+    assert {r["last4"] for r in result["redactions"] if r["kind"] == "ssn"} == {"5678", "5672"}
+
+
+def test_short_numbers_around_a_masked_account_do_not_refuse():
+    """"123 [box] 45 6789" must not read as an SSN once the number between is gone."""
+    text, _ = _masked(_page_of([(72, "123"), (120, "4417200935"), (210, "45 6789 end")]))
+    assert text.endswith("123 45 6789 end")
+
+
+OUTSIDE_PRINT = [
+    "field", "field_never_drawn", "free_text", "sticky_note", "metadata", "embedded_file",
+    "file_note", "link", "toc", "page_label", "script", "image_metadata", "layer_name",
+    "hidden_layer", "cropped", "off_page",
+]
+
+
+def _page_with(place: str, number: str) -> bytes:
+    """A digital page that carries ``number`` somewhere else than in its print."""
+    doc = fitz.open(stream=_page_of("Ends"), filetype="pdf")
+    page = doc[0]
+    if place.startswith("field"):
+        widget = fitz.Widget()
+        widget.field_name, widget.field_type = "acct", fitz.PDF_WIDGET_TYPE_TEXT
+        widget.rect, widget.field_value = fitz.Rect(72, 200, 300, 220), number
+        page.add_widget(widget)
+        if place == "field_never_drawn":
+            doc.xref_set_key(next(page.widgets()).xref, "AP", "null")
+    elif place == "free_text":
+        page.add_freetext_annot(fitz.Rect(72, 200, 300, 220), f"Acct {number}")
+    elif place == "sticky_note":
+        page.add_text_annot((72, 200), f"Acct {number}")
+    elif place == "metadata":
+        doc.set_metadata({"title": f"Statement {number}"})
+        doc.set_xml_metadata(f"<x>{number}</x>")
+    elif place == "embedded_file":
+        doc.embfile_add(f"{number}.txt", number.encode())
+    elif place == "file_note":
+        page.add_file_annot((72, 200), number.encode(), f"{number}.txt")
+    elif place == "link":
+        page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(72, 50, 90, 60),
+                          "uri": f"https://bank.test/{number}"})
+    elif place == "toc":
+        doc.set_toc([[1, f"Acct {number}", 1]])
+    elif place == "page_label":
+        doc.set_page_labels([{"startpage": 0, "prefix": number, "style": "D"}])
+    elif place == "script":
+        doc.xref_set_key(doc.pdf_catalog(), "OpenAction", f"<</S/JavaScript/JS({number})>>")
+    elif place == "image_metadata":
+        pixels = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20))
+        pixels.clear_with(200)
+        page.insert_image(fitz.Rect(72, 200, 92, 220), pixmap=pixels)
+        xref = doc.get_new_xref()
+        doc.update_object(xref, "<</Type/Metadata>>")
+        doc.update_stream(xref, number.encode(), new=True)
+        doc.xref_set_key(page.get_images()[0][0], "Metadata", f"{xref} 0 R")
+    elif place == "layer_name":
+        page.insert_text((72, 200), "Layer", oc=doc.add_ocg(f"Acct {number}"))
+    elif place == "hidden_layer":
+        page.insert_text((72, 200), f"Acct {number}", oc=doc.add_ocg("Layer", on=False))
+    elif place == "cropped":
+        page.insert_text((72, 700), f"Acct {number}")
+        page.set_cropbox(fitz.Rect(20, 20, 600, 400))
+    elif place == "off_page":
+        page.insert_text((72, 1000), f"Acct {number}")
+    return doc.tobytes()
+
+
+def _everything_in(pdf: bytes) -> str:
+    """Every object and stream of the file, and the text wherever it lies."""
+    doc = fitz.open(stream=pdf, filetype="pdf")
+    parts = [doc.xref_object(-1)]
+    for xref in range(1, doc.xref_length()):
+        parts.append(doc.xref_object(xref))
+        if doc.xref_is_stream(xref):
+            parts.append(doc.xref_stream(xref).decode("latin-1"))
+    for page in doc:
+        page.set_cropbox(page.mediabox)
+        parts += [w[4] for w in page.get_text("words", clip=fitz.INFINITE_RECT())]
+    return "\n".join(parts)
+
+
+@pytest.mark.parametrize("number", ["4417200935", SSN])
+@pytest.mark.parametrize("place", OUTSIDE_PRINT)
+def test_no_number_is_left_outside_the_page_print(place, number):
+    data = _page_with(place, number)
+    # insert_text writes its strings in hex.
+    written = (number, number.encode().hex())
+    assert any(n in _everything_in(data) for n in written)
+
+    text, result = _masked(data)
+    left = _everything_in(result["pdf_bytes"])
+    assert not any(n in left for n in written)
+    assert "Statement of accounts for the test household Ends" in text
+
+
+def test_a_locked_document_is_never_answered_as_a_clean_copy():
+    doc = fitz.open(stream=_page_of("Account 4417200935 open"), filetype="pdf")
+    aes = fitz.PDF_ENCRYPT_AES_256
+    # Opens without a password, only its editing is locked: masked as usual.
+    text, _ = _masked(doc.tobytes(encryption=aes, owner_pw="owner", user_pw=""))
+    assert text.endswith("Account open")
+    with pytest.raises(ValueError, match="encrypted"):
+        _masked(doc.tobytes(encryption=aes, owner_pw="owner", user_pw="user"))
+
+
+def test_the_text_layer_under_a_scan_is_kept_with_the_flag():
+    scan, words = _scan_of("Account 4417200935 open")
+    doc = fitz.open(stream=scan, filetype="pdf")
+    for y, line in ((60, "Statement of accounts"), (100, "Account 4417200935 open")):
+        doc[0].insert_text((72, y), line, fontsize=11, render_mode=3)
+    result = ir.redact_identifiers(
+        doc.tobytes(), ocr=_pixel_reading_ocr(words), mask_account_numbers=True)
+    text = fitz.open(stream=result["pdf_bytes"], filetype="pdf")[0].get_text()
+    assert "Statement of accounts" in text
+    assert not re.search(r"\d", text)
+
+
+def test_without_the_flag_a_text_layer_is_redacted_as_before():
+    data = _page_of("Account 4417200935 Routing 021000021", f"SSN {SSN}")
+    result = ir.redact_identifiers(data, ocr=lambda *_: {})
+    text = fitz.open(stream=result["pdf_bytes"], filetype="pdf")[0].get_text()
+    assert "4417200935" in text and "021000021" in text
+    assert [r["kind"] for r in result["redactions"]] == ["ssn"]
+
+
+SCANNED = (
+    "Account 4417200935 open",
+    "Card 0001 2345 6789 open",
+    f"SSN {SSN} 912-34-5672 2025",
+    [(72, "Row 1234"), (150, "733104928865"), (250, "56789 end")],
+    "Paid 01/05/2025 1,250.00 call 512-555-0100",
+)
+
+
+def test_a_scan_with_a_ten_digit_account_is_masked_only_with_the_flag():
+    scan, words = _scan_of(*SCANNED)
+    ocr = _pixel_reading_ocr(words)
+    with pytest.raises(ir.RedactionIncompleteError, match="misread identifier"):
+        ir.redact_identifiers(scan, ocr=ocr)
+
+    result = ir.redact_identifiers(scan, ocr=ocr, mask_account_numbers=True)
+    seen = " ".join(w.text for w in ocr(result["pdf_bytes"], [0])[0])
+    for part in ("4417", "0935", "0001", "2345 6789", "7331", "8865", "912-"):
+        assert part not in seen, seen
+    for part in ("5678", "5672 2025", "Row 1234", "56789 end", "01/05/2025 1,250.00",
+                 "512-555-0100"):
+        assert part in seen, seen
+    assert [r["kind"] for r in result["redactions"]].count("account") == 3
+
+
+def test_a_number_read_only_as_a_line_is_masked_and_listed_once():
+    scan, words = _scan_of("Card 0001 2345 6789 open")
+    line = fitz.Rect(words[-5][1])
+    for _, rect in words[-5:]:
+        line |= rect
+    calls = []
+
+    def ocr(pdf_bytes, pages):
+        calls.append(1)
+        text = "Card 0001 2345 6789 open" if len(calls) == 1 else "Card open"
+        return {0: [ir.Word("C", fitz.Rect(line.x0, line.y0, line.x0 + 6, line.y1)),
+                    ir.Word(text, line, "line")]}
+
+    result = ir.redact_identifiers(scan, ocr=ocr, mask_account_numbers=True)
+    assert [(r["kind"], r["last4"]) for r in result["redactions"]] == [("account", "")]
+    pix = fitz.open(stream=result["pdf_bytes"], filetype="pdf")[0].get_pixmap(dpi=144)
+    number = words[-4][1] | words[-2][1]
+    y = int((number.y0 + number.y1) / 2 * 2)
+    assert all(max(pix.pixel(x, y)[:3]) < 20
+               for x in range(int(number.x0 * 2) + 2, int(number.x1 * 2) - 2))
+
+    # The same line still read whole in the check pass: refused.
+    def unmasked(pdf_bytes, pages):
+        return {0: [ir.Word("Card 0001 2345 6789 open", line, "line")]}
+
+    with pytest.raises(ir.RedactionIncompleteError, match="still readable"):
+        ir.redact_identifiers(scan, ocr=unmasked, mask_account_numbers=True)
+
+
+def test_a_comb_field_read_box_by_box_still_refuses_with_the_flag():
+    scan, words = _scan_of("Account 1 2 3 4 5 6 7 8")
+    with pytest.raises(ir.RedactionIncompleteError, match="misread identifier"):
+        ir.redact_identifiers(scan, ocr=_pixel_reading_ocr(words), mask_account_numbers=True)
+
+
+@pytest.mark.parametrize("line", ["Account 4417200935", "Card 0001 2345 6789"])
+def test_the_check_refuses_when_an_account_number_survives(monkeypatch, line):
+    monkeypatch.setattr(fitz.Page, "apply_redactions", lambda self, **_: None)
+    scan, words = _scan_of(line)
+    for data, ocr in ((_page_of(line), lambda *_: {}), (scan, _pixel_reading_ocr(words))):
+        with pytest.raises(ir.RedactionIncompleteError, match="still readable") as refused:
+            ir.redact_identifiers(data, ocr=ocr, mask_account_numbers=True)
+        # Counts and page numbers only, never the number.
+        assert not re.search(r"\d{3}", str(refused.value))
+
+
+def test_route_keeps_results_with_and_without_account_numbers_apart(
+    client, auth_headers, monkeypatch
+):
+    import base64
+    import json
+
+    from app.services import cache_service
+
+    store: dict[str, dict] = {}
+    monkeypatch.setattr(cache_service, "get_cached",
+                        lambda *a: store.get(cache_service._cache_key(*a)))
+    monkeypatch.setattr(cache_service, "put_cached",
+                        lambda h, op, payload, params: store.__setitem__(
+                            cache_service._cache_key(h, op, params), payload))
+    data = _page_of("Account 4417200935 open")
+
+    def post(**fields) -> str:
+        body = json.dumps({"content_base64": base64.b64encode(data).decode(), **fields})
+        response = client.post("/redact/identifiers", content=body,
+                               headers=auth_headers("POST", "/redact/identifiers", body))
+        assert response.status_code == 200, response.text
+        pdf = base64.b64decode(response.json()["data"]["pdf_base64"])
+        return fitz.open(stream=pdf, filetype="pdf")[0].get_text()
+
+    assert "4417200935" in post()
+    # The key a request without the flag always had.
+    plain = cache_service._cache_key(cache_service.content_hash(data), "redact_identifiers",
+                                     {"media_type": "application/pdf"})
+    assert list(store) == [plain]
+    assert "4417200935" not in post(mask_account_numbers=True)
+    assert len(store) == 2
+    # Both now answer from the cache, each its own.
+    assert "4417200935" in post(mask_account_numbers=False)
+    assert "4417200935" not in post(mask_account_numbers=True)
+
+
+def _statement_with_check_picture(stamp: bool = False) -> tuple[bytes, list]:
+    """A digital statement with a picture of a check, 4% of the page."""
+    check = fitz.open()
+    paper = check.new_page(width=230, height=90)
+    paper.insert_text((10, 70), "021000021 4417200935", fontsize=14)
+    picture = paper.get_pixmap(dpi=300).tobytes("png")
+    doc = fitz.open(stream=_page_of("Checks paid this month"), filetype="pdf")
+    where = fitz.Rect(72, 300, 302, 390)
+    if stamp:
+        doc[0].add_stamp_annot(where, stamp=picture)
+    else:
+        doc[0].insert_image(where, stream=picture)
+    words = [(w[4], fitz.Rect(w[:4]) + (72, 300, 72, 300)) for w in paper.get_text("words")]
+    return doc.tobytes(), words
+
+
+@pytest.mark.parametrize("stamp", [False, True])
+def test_a_check_picture_on_a_digital_statement_is_read_and_masked(stamp):
+    data, words = _statement_with_check_picture(stamp)
+    assert not any(ir.needs_ocr(p) for p in fitz.open(stream=data, filetype="pdf"))
+    assert ir.account_copy_needs_ocr(data)
+    ocr = _pixel_reading_ocr(words)
+    result = ir.redact_identifiers(data, ocr=ocr, mask_account_numbers=True)
+    assert result["ocr_pages"] == [0]
+    assert {(r["kind"], r["last4"]) for r in result["redactions"]} == {("account", "")}
+    seen = " ".join(w.text for w in ocr(result["pdf_bytes"], [0])[0])
+    assert not re.search(r"\d", seen), seen
+
+
+def test_a_digital_page_without_a_picture_needs_no_ocr_with_the_flag():
+    assert not ir.account_copy_needs_ocr(_page_of("Account 4417200935"))
+
+
+def test_print_outside_the_pictures_is_left_to_the_text_layer():
+    """OCR reads the whole page; a comb it sees in digital print must not refuse."""
+    data, _ = _statement_with_check_picture()
+    comb = [ir.Word(str(n), fitz.Rect(72 + 12 * n, 150, 80 + 12 * n, 162)) for n in range(8)]
+    result = ir.redact_identifiers(data, ocr=lambda *_: {0: comb}, mask_account_numbers=True)
+    assert result["redactions"] == []
+
+
+def test_the_route_queues_a_statement_with_a_check_picture(client, auth_headers, monkeypatch):
+    import base64
+    import json
+
+    from app.routes import redact as route
+
+    started = []
+    monkeypatch.setattr(route, "_run_identifier_redaction", lambda *a, **k: started.append(k))
+    data, _ = _statement_with_check_picture(stamp=True)
+    body = json.dumps({
+        "content_base64": base64.b64encode(data).decode(), "mask_account_numbers": True,
+    })
+    response = client.post("/redact/identifiers", content=body,
+                           headers=auth_headers("POST", "/redact/identifiers", body))
+    assert response.json()["status"] == "pending"
+    assert started == [{"mask_account_numbers": True}]
+
+
+def test_nine_unlabelled_digits_on_a_scan_are_masked_whole():
+    scan, words = _scan_of("Routing 021000021 end", "SSN 912345678 end")
+    ocr = _pixel_reading_ocr(words)
+    result = ir.redact_identifiers(scan, ocr=ocr, mask_account_numbers=True)
+    assert {(r["kind"], r["last4"]) for r in result["redactions"]} == {
+        ("account", ""), ("ssn", "5678"),
+    }
+    seen = " ".join(w.text for w in ocr(result["pdf_bytes"], [0])[0])
+    assert "0021" not in seen
+
+
+def test_a_masked_number_leaves_the_lines_around_it_whole():
+    doc = fitz.open()
+    page = doc.new_page()
+    lines = ["Beginning balance and deposits", "Account 4417200935 checking",
+             f"Payer Northwind {SSN} Traders", "Withdrawals and fees by type"]
+    for n, line in enumerate(lines):
+        page.insert_text((72, 100 + 12 * n), line, fontsize=11)
+    text, _ = _masked(doc.tobytes())
+    assert text == ("Beginning balance and deposits Account checking "
+                    "Payer Northwind 5678 Traders Withdrawals and fees by type")
+
+
+@pytest.mark.parametrize("angle", [10, 25, 35, 45, 60])
+def test_a_slanted_number_is_masked_or_refused(angle):
+    doc = fitz.open(stream=_page_of("Ends"), filetype="pdf")
+    at = fitz.Point(200, 500)
+    doc[0].insert_text(at, "12345678901234567890", fontsize=14,
+                       morph=(at, fitz.Matrix(angle)))
+    try:
+        text, _ = _masked(doc.tobytes())
+    except ir.RedactionIncompleteError:
+        return
+    assert not re.search(r"\d", text)

@@ -132,6 +132,7 @@ def test_health_lists_capabilities(client):
         "ocr-queue:persistent",
         "identifier-redaction:rapid-ocr",
         "identifier-redaction:text-fallback",
+        "identifier-redaction:account-numbers",
         "orientation:rapid-ocr",
         "tables:rapid-table",
     ]

@@ -136,6 +136,41 @@ def test_the_worker_redacts_and_caches_with_the_flag(monkeypatch):
     assert result["client_hidden_pages_checked"] == 0
 
 
+def test_a_post_that_hides_account_numbers_never_shares_a_task_with_a_plain_one(monkeypatch):
+    """TAX-15142: a copy that still shows account numbers must not answer a POST
+    that asked for them hidden, in flight or from the cache."""
+    calls, cached = [], []
+    monkeypatch.setattr(
+        route.identifier_redaction,
+        "redact_identifiers",
+        lambda data, media_type, **k: calls.append(k) or {
+            "pdf_bytes": b"%PDF-masked", "redactions": [], "ocr_pages": [],
+        },
+    )
+    monkeypatch.setattr(cache_service, "put_cached", lambda *a, **k: cached.append(a[3]))
+    data = _scan_bytes("one scan, account numbers shown and hidden")
+    plain, plain_bg = _post(data)
+    assert list(route._inflight) == [
+        (cache_service.content_hash(data), "application/pdf", False, True)
+    ]
+    hidden, hidden_bg = _post(data, mask_account_numbers=True)
+    assert hidden["task_id"] != plain["task_id"]
+    again, again_bg = _post(data, mask_account_numbers=True)
+    assert again["task_id"] == hidden["task_id"]
+    assert again_bg.tasks == []
+    _run(plain_bg)
+    _run(hidden_bg)
+    assert calls == [
+        {"detect_client_hidden": True},
+        {"detect_client_hidden": True, "mask_account_numbers": True},
+    ]
+    assert cached == [
+        {"media_type": "application/pdf"},
+        {"media_type": "application/pdf", "mask_account_numbers": True},
+    ]
+    assert route._inflight == {}
+
+
 def test_different_bytes_get_their_own_task():
     first, _ = _post(_scan_bytes("first scan"))
     second, second_bg = _post(_scan_bytes("second scan"))

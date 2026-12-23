@@ -1596,6 +1596,82 @@ def _scan(
     return found, ocr_pages
 
 
+def _half_turned(rect: fitz.Rect, page: fitz.Page) -> fitz.Rect:
+    """A shown box on the same page shown the other way up; its own inverse."""
+    w, h = page.rect.width, page.rect.height
+    return fitz.Rect(w - rect.x1, h - rect.y1, w - rect.x0, h - rect.y0)
+
+
+def _mask_upside_down(
+    pdf_bytes: bytes, pages: list[int], small: set[int], found: list[Found], ocr: OcrWords
+) -> tuple[bytes, list[Found]]:
+    """The masked copy read again the other way up, and what that added.
+
+    OCR turns an upside-down line itself, but in a font it does not know, such
+    as the number line of a check, it guesses wrong and reads letters: a check
+    picture on a page shown upside down kept its account number (TAX-15142).
+    ``found`` is what is masked already, ``small`` the pages searched only in
+    their pictures. The last reading must find nothing, so a page that needs
+    no box is read once and one that does is read again as the check.
+    """
+    added: list[Found] = []
+    for _ in range(2):
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        turned = fitz.open(stream=pdf_bytes, filetype="pdf")
+        for page in turned:
+            page.set_rotation((page.rotation + 180) % 360)
+        # Every box drawn so far, in the frame of the page as turned.
+        masked: dict[int, list[Found]] = {}
+        fills: dict[int, list[fitz.Rect]] = {}
+        for f in found + added:
+            page = doc[f.page]
+            shown = f.rects if f.source == "ocr" else [r * page.rotation_matrix for r in f.rects]
+            masked.setdefault(f.page, []).append(
+                replace(f, rects=tuple(_half_turned(r, page) for r in shown)))
+            fills.setdefault(f.page, []).extend(
+                _half_turned(_drawn_box(f, r, page) * page.rotation_matrix, page)
+                for r in f.rects)
+        token = _OWN_FILLS.set(fills)
+        try:
+            read = ocr(turned.tobytes(), pages)
+        finally:
+            _OWN_FILLS.reset(token)
+
+        hits: list[Found] = []
+        for i, words in read.items():
+            page = turned[i]
+            if i in small:
+                pictures = _image_rects(page)
+                words = [w for w in words if any(w.rect.intersects(r) for r in pictures)]
+            here = masked.get(i, [])
+            around = _around_boxes(words, [r for f in here for r in f.rects])
+            if bare_suspect_runs(around, accounts=True):
+                raise RedactionIncompleteError(
+                    f"page(s) [{i}] contain digit runs that may be a misread "
+                    "identifier; identifiers there cannot be ruled out"
+                )
+            hits += _accounts_left(i, words, "ocr", page, here)
+            hits += find_identifiers(i, around, "ocr", page, exact=True, accounts=True)
+        if not hits:
+            return pdf_bytes, added
+        if added:
+            break
+        added = [
+            replace(f, rects=tuple(_half_turned(r, turned[f.page]) for r in f.rects))
+            for f in hits
+        ]
+        for f in added:
+            for rect in f.rects:
+                doc[f.page].add_redact_annot(_drawn_box(f, rect, doc[f.page]), fill=(0, 0, 0))
+        for i in {f.page for f in added}:
+            doc[i].apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
+        pdf_bytes = doc.tobytes(garbage=4, deflate=True)
+    raise RedactionIncompleteError(
+        f"{len(hits)} identifier(s) still readable after redaction on page(s) "
+        f"{sorted({f.page for f in hits})}"
+    )
+
+
 def redact_identifiers(
     data: bytes,
     media_type: str = "application/pdf",
@@ -1691,7 +1767,14 @@ def redact_identifiers(
         )
         words = without_accounts(i, words, "text_layer")
         remaining.extend(find_identifiers(i, words, "text_layer", page))
-    boxed = {f.page for f in found}
+    # On a page read only for its pictures, a box clear of them changed nothing
+    # that was read.
+    boxed = {
+        f.page for f in found if f.page not in pictures or any(
+            (_drawn_box(f, r, doc[f.page]) * doc[f.page].rotation_matrix).intersects(p)
+            for r in f.rects for p in pictures[f.page]
+        )
+    }
     check_pages = [i for i in ocr_pages if i in boxed]
     if check_pages:
         # The unread-print test of the check pass knows our own black boxes
@@ -1735,6 +1818,9 @@ def redact_identifiers(
         raise RedactionIncompleteError(
             f"{len(remaining)} identifier(s) still readable after redaction on page(s) {pages}"
         )
+    if mask_account_numbers and ocr_pages:
+        redacted, more = _mask_upside_down(redacted, ocr_pages, set(pictures), found, ocr)
+        found += more
 
     return {
         "pdf_bytes": redacted,

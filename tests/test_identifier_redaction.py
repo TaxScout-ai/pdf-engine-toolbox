@@ -51,7 +51,8 @@ def _pixel_reading_ocr(words: list[tuple[str, fitz.Rect]]):
     """A stand-in for PaddleOCR that reads, character by character, what is not blacked out.
 
     Glyph ink is dark too, so a character counts as blacked out only when its
-    whole cell, sampled across the line's height band, is black.
+    whole cell, sampled across the line's height band, is black. A page turned
+    a half turn is read as the same words, each where it then stands.
     """
 
     def ocr(pdf_bytes: bytes, pages: list[int]) -> dict[int, list[ir.Word]]:
@@ -61,6 +62,10 @@ def _pixel_reading_ocr(words: list[tuple[str, fitz.Rect]]):
             pix = doc[i].get_pixmap(dpi=144)
             scale = 2
             readable = []
+            turned = doc[i].rotation == 180
+            if turned:
+                doc[i].set_rotation(0)
+                pix = doc[i].get_pixmap(dpi=144)
             for text, rect in words:
                 cell = rect.width / len(text)
                 visible = ""
@@ -76,7 +81,8 @@ def _pixel_reading_ocr(words: list[tuple[str, fitz.Rect]]):
                     if not black:
                         visible += ch
                 if visible:
-                    readable.append(ir.Word(visible, rect))
+                    readable.append(ir.Word(
+                        visible, ir._half_turned(rect, doc[i]) if turned else rect))
             out[i] = readable
         return out
 
@@ -815,3 +821,65 @@ def test_a_slanted_number_is_masked_or_refused(angle):
     except ir.RedactionIncompleteError:
         return
     assert not re.search(r"\d", text)
+
+
+@pytest.mark.parametrize("small", [False, True])
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_a_number_only_readable_the_other_way_up_is_masked(small, rotation):
+    """OCR reads the number line of an upside-down check as letters."""
+    if small:
+        data, words = _statement_with_check_picture()
+        number = next(r for t, r in words if t == "4417200935")
+    else:
+        data, words = _scan_of("Account 4417200935 open")
+        number = next(r for t, r in words if t == "4417200935")
+    doc = fitz.open(stream=data, filetype="pdf")
+    doc[0].set_rotation(rotation)
+    data = doc.tobytes()
+    calls = []
+
+    def ocr(pdf_bytes, pages):
+        page = fitz.open(stream=pdf_bytes, filetype="pdf")[0]
+        calls.append(page.rotation)
+        rect = number * page.rotation_matrix
+        middle = (number.tl + number.br) / 2
+        page.set_rotation(0)
+        black = max(page.get_pixmap(dpi=72).pixel(int(middle.x), int(middle.y))[:3]) < 20
+        text = "5E6002LT" if calls[-1] == rotation else "4417200935"
+        return {0: [] if black else [ir.Word(text, rect)]}
+
+    result = ir.redact_identifiers(data, ocr=ocr, mask_account_numbers=True)
+    other = (rotation + 180) % 360
+    # Read once each way up; only the reading that boxed something is repeated.
+    assert calls == [rotation, other, other]
+    assert [(r["kind"], r["last4"]) for r in result["redactions"]] == [("account", "")]
+    out = fitz.open(stream=result["pdf_bytes"], filetype="pdf")[0]
+    assert out.rotation == rotation
+    out.set_rotation(0)
+    pix = out.get_pixmap(dpi=144)
+    y = int(number.y0 + number.y1)
+    assert all(max(pix.pixel(x, y)[:3]) < 20
+               for x in range(int(number.x0 * 2) + 2, int(number.x1 * 2) - 2))
+
+
+def test_a_number_the_other_way_up_that_survives_its_box_refuses():
+    scan, words = _scan_of("Account 4417200935 open")
+    number = next(r for t, r in words if t == "4417200935")
+
+    def ocr(pdf_bytes, pages):
+        turned = fitz.open(stream=pdf_bytes, filetype="pdf")[0].rotation == 180
+        return {0: [ir.Word("4417200935", number)] if turned else []}
+
+    with pytest.raises(ir.RedactionIncompleteError, match="still readable"):
+        ir.redact_identifiers(scan, ocr=ocr, mask_account_numbers=True)
+
+
+def test_a_box_clear_of_the_pictures_does_not_repeat_the_ocr():
+    data, _ = _statement_with_check_picture()
+    doc = fitz.open(stream=data, filetype="pdf")
+    doc[0].insert_text((72, 600), "Account 4417200935 open", fontsize=11)
+    calls = []
+    result = ir.redact_identifiers(
+        doc.tobytes(), ocr=lambda *_: calls.append(1) or {0: []}, mask_account_numbers=True)
+    assert [r["source"] for r in result["redactions"]] == ["text_layer"]
+    assert len(calls) == 2  # once each way up, no check of an untouched picture

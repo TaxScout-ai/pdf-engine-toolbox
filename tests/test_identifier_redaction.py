@@ -883,3 +883,117 @@ def test_a_box_clear_of_the_pictures_does_not_repeat_the_ocr():
         doc.tobytes(), ocr=lambda *_: calls.append(1) or {0: []}, mask_account_numbers=True)
     assert [r["source"] for r in result["redactions"]] == ["text_layer"]
     assert len(calls) == 2  # once each way up, no check of an untouched picture
+
+
+# Nine digits without dashes under the label of their box (TAX-15650): an IRS
+# form keeps an SSN this way, one digit per comb cell.
+BARE = "912345678"
+
+
+def _form_page(*prints: tuple[float, float, str], fields=()) -> bytes:
+    """A page with ``prints`` at (x, y) and comb fields (x, y, value)."""
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 700), "Filler print for a usable text layer of the page. " * 2,
+                     fontsize=8)
+    for x, y, text in prints:
+        page.insert_text((x, y), text, fontsize=9)
+    for n, (x, y, value) in enumerate(fields):
+        widget = fitz.Widget()
+        widget.field_name, widget.field_type = f"f{n}", fitz.PDF_WIDGET_TYPE_TEXT
+        widget.rect, widget.field_value = fitz.Rect(x, y, x + 108, y + 14), value
+        widget.text_maxlen, widget.field_flags = 9, fitz.PDF_TX_FIELD_IS_COMB
+        page.add_widget(widget)
+    return doc.tobytes()
+
+
+def _digits_left(result: dict) -> str:
+    doc = fitz.open(stream=result["pdf_bytes"], filetype="pdf")
+    return "\n".join(re.sub(r"[ \n]", "", page.get_text()) for page in doc)
+
+
+def _redact(data: bytes) -> dict:
+    return ir.redact_identifiers(data, ocr=lambda *_: pytest.fail("no OCR for a text page"))
+
+
+@pytest.mark.parametrize("label", [
+    "Your social security number", "Spouse's SSN", "Soc. sec. no.", "RECIPIENT'S TIN",
+    "Employer identification number (EIN)", "Taxpayer ID", "Identifying number",
+])
+def test_bare_digits_under_a_label_are_masked(label):
+    result = _redact(_form_page((300, 100, label), (302, 113, BARE)))
+    assert "91234" not in _digits_left(result) and "5678" in _digits_left(result)
+    assert [r["last4"] for r in result["redactions"]] == ["5678"]
+
+
+def test_a_comb_field_is_masked_in_print_and_in_the_file():
+    result = _redact(_form_page(
+        (400, 100, "Your social security number"), (72, 113, "Smith"),
+        fields=[(400, 104, BARE)]))
+    assert "91234" not in _digits_left(result) and "5678" in _digits_left(result)
+    out = fitz.open(stream=result["pdf_bytes"], filetype="pdf")
+    assert not out.is_form_pdf
+    assert not any(BARE in out.xref_object(x) or BARE.encode() in (out.xref_stream(x) or b"")
+                   for x in range(1, out.xref_length()))
+
+
+def test_a_hole_in_the_object_table_stops_nothing():
+    data = _form_page((300, 100, f"SSN {SSN}"))
+    size = fitz.open(stream=data, filetype="pdf").xref_length()
+    root = re.search(rb"/Root \d+ 0 R", data).group(0)
+    previous = re.search(rb"startxref\s+(\d+)", data).group(1)
+    first = data.index(b"\n1 0 obj") + 1
+    data += b"\n"
+    data += (
+        b"xref\n%d 1\n%010d 00000 n \ntrailer\n<</Size %d%s/Prev %s>>\n"
+        b"startxref\n%d\n%%%%EOF"
+    ) % (size + 3, first, size + 4, root, previous, len(data))
+    with pytest.raises(fitz.mupdf.FzErrorBase):
+        fitz.open(stream=data, filetype="pdf").xref_get_keys(size)
+    assert ir._fields_as_print(data) == data
+
+
+def test_every_row_under_a_table_heading_is_masked():
+    rows = [(f"Kid{n} Sample", f"91234567{n}") for n in range(4)]
+    prints = [(150, 90, "Dependent's"), (150, 101, "social security number"), (72, 101, "Name")]
+    for n, (name, number) in enumerate(rows):
+        # The name ends right before the number, as on a full row.
+        prints += [(96, 116 + 12 * n, name), (152, 116 + 12 * n, number)]
+    result = _redact(_form_page(*prints))
+    assert "91234" not in _digits_left(result)
+    assert len(result["redactions"]) == 4
+
+
+def test_a_label_under_a_signature_line_names_the_number():
+    result = _redact(_form_page((300, 100, BARE), (300, 112, "Social security number")))
+    assert "91234" not in _digits_left(result)
+
+
+def test_a_repeat_with_no_label_is_masked_on_every_page():
+    doc = fitz.open(stream=_form_page((300, 100, "SSN 912-34-5678")), filetype="pdf")
+    doc.insert_pdf(fitz.open(stream=_form_page((72, 60, f"Sample A {BARE}")), filetype="pdf"))
+    result = _redact(doc.tobytes())
+    assert "91234" not in _digits_left(result)
+    assert [r["page"] for r in result["redactions"]] == [0, 1]
+
+
+@pytest.mark.parametrize("prints", [
+    [(300, 100, "Routing number"), (300, 113, "021000021")],
+    [(300, 88, "Your social security number"), (300, 113, "Routing number 021000021")],
+    [(300, 80, "Social security number"), (300, 100, "Account number"), (300, 113, "021000021")],
+    [(300, 100, "Total assets"), (300, 113, "021000021")],
+])
+def test_other_nine_digit_numbers_stay_readable(prints):
+    result = _redact(_form_page(*prints))
+    assert "021000021" in _digits_left(result) and result["redactions"] == []
+
+
+@pytest.mark.parametrize("text", [
+    "SSN 912\u201134\u20115678", "SSN 912\u201334\u20135678", "SSN 912 - 34 - 5678",
+])
+def test_an_ssn_with_other_dashes_is_masked(text):
+    doc = fitz.open(stream=_form_page(), filetype="pdf")
+    doc[0].insert_htmlbox(fitz.Rect(72, 90, 400, 120), text)
+    result = _redact(doc.tobytes())
+    assert [r["last4"] for r in result["redactions"]] == ["5678"]
+    assert "912" not in _digits_left(result)

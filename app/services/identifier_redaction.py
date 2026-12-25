@@ -11,7 +11,9 @@ document's own text layer or OCR by those last four digits.
 
 Where the numbers are found:
   * a page with a usable text layer — its words (digital PDFs and PDFs that
-    already carry an OCR text layer);
+    already carry an OCR text layer). Form fields are turned into print first,
+    and nine digits without dashes are named by the label over them, the way
+    the IRS forms hold an SSN (TAX-15650);
   * a page without one (a scan or a photo) — RapidOCR words, read on the
     shared OCR workers (TAX-6876). Paddle left the engine in TAX-6995.
 
@@ -43,9 +45,12 @@ log = structlog.get_logger()
 # "(SSN)-", "W2-"; TAX-9096) as well as a longer number; an identifier shape
 # inside a longer dashed number is masked too — over-masking, never a leak.
 _NOT_AFTER_NUMBER = r"(?<!\d)"
-_SSN = re.compile(_NOT_AFTER_NUMBER + r"(\d{3})([- ])(\d{2})\2(\d{4})(?![\d-])")
+_SSN = re.compile(_NOT_AFTER_NUMBER + r"(\d{3})( - |[- ])(\d{2})\2(\d{4})(?![\d-])")
 # 12-3456789: an EIN.
-_EIN = re.compile(_NOT_AFTER_NUMBER + r"(\d{2})-(\d{7})(?![\d-])")
+_EIN = re.compile(_NOT_AFTER_NUMBER + r"(\d{2})(?:-| - )(\d{7})(?![\d-])")
+# Dashes and spaces a program prints in place of the typed ones.
+_PLAIN = str.maketrans({**dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-"),
+                        "\u00a0": " ", "\u202f": " "})
 # Nine bare digits shortly after a label naming an identifier. Unlabeled runs
 # (routing and account numbers) are not identifiers and stay readable, unless the
 # caller asks for ``mask_account_numbers`` (``find_accounts``).
@@ -57,6 +62,23 @@ _LABELED_BARE = re.compile(
     re.IGNORECASE,
 )
 _SSN_LABEL = re.compile(r"\b(SSN|ITIN|social\s+security)\b", re.IGNORECASE)
+# The label of an identifier's box on a form, which stands over the number and
+# not before it (TAX-15650). Used only for nine digits in a row, so a wide net
+# costs nothing: "Social security wages" never has such a number under it.
+_BOX_LABEL = re.compile(
+    r"\b(?:SSN|S\.\s?S\.\s?N|SS\s?(?:#|no\b)|I?TIN|F?EIN|soc(?:ial|\.)?\s+sec(?:urity|\.)?|"
+    r"(?:taxpayer|employer|payer|recipient|borrower|student|filer|federal)(?:['\u2019]?s)?\s+"
+    r"(?:identification|identifying|id)\b|identif(?:ication|ying)\s+(?:number|no\b))",
+    re.IGNORECASE,
+)
+# Words that name another kind of number when they stand right before it.
+_OTHER_LABEL = re.compile(
+    r"\b(?:routing|rout\.|RTN|ABA|account|acct\.?|control|document|reference|confirmation|"
+    r"phone|tel\.?|fax|invoice|policy|check)(?:\s+(?:transit|number|no\.?|num\.?|id))*[\s:#.]*$",
+    re.IGNORECASE,
+)
+# Nine digits in a row, or one by one as a form's comb field prints them.
+_NINE_DIGITS = re.compile(r"(?<!\d)\d{9}(?!\d)|(?<!\d)(?<!\d )\d(?: ?\d){8}(?! ?\d)")
 _EIN_LABEL = re.compile(r"\b(EIN|FEIN|employer)\b", re.IGNORECASE)
 
 # A text layer counts as usable when it has some length and real words;
@@ -401,6 +423,7 @@ def _matches(
             elif len(digits) > 9:
                 yield from _embedded_identifiers(normalized, start, end, exact)
         return
+    line = line.translate(_PLAIN)
     for m in _SSN.finditer(line):
         yield m.start(), m.end(), "ssn", m.group(1) + m.group(3) + m.group(4)
     for m in _EIN.finditer(line):
@@ -537,20 +560,112 @@ def _part_rect(word: Word, lo: int, hi: int, page: fitz.Page | None, source: str
     return fitz.Rect(left, word.rect.y0, right, word.rect.y1)
 
 
+def _segments(line: list[Word]) -> list[tuple[str, fitz.Rect]]:
+    """A reading line cut where the gap is wider than the print is high: the
+    texts of neighbouring boxes of a form."""
+    parts: list[tuple[str, fitz.Rect]] = []
+    for w in line:
+        if parts and w.rect.x0 - parts[-1][1].x1 <= max(w.rect.height, parts[-1][1].height):
+            text, rect = parts[-1]
+            parts[-1] = (f"{text} {w.text}", rect | w.rect)
+        else:
+            parts.append((w.text, fitz.Rect(w.rect)))
+    return parts
+
+
+def _box_label(rect: fitz.Rect, before: str, lines: list[list[Word]]) -> str:
+    """The identifier label a bare number at ``rect`` belongs to, or "".
+
+    ``before`` is the text in front of it on its own line. Otherwise the label
+    is the nearest print over the number, in its column: other numbers are
+    passed (the rows of a table), and the first words found decide. A label may
+    be broken over a few lines. A number under no words at all may have its
+    label right below, as signature lines do.
+    """
+    named = None
+    for named in _BOX_LABEL.finditer(before):
+        pass
+    if named and not re.search(r"[^\W\d_]{4}", before[named.end():]):
+        return named.group(0)
+    if _OTHER_LABEL.search(before):
+        return ""
+
+    def column(line: list[Word]) -> tuple[str, fitz.Rect] | None:
+        # The words themselves must stand over the number: in a table row the
+        # name beside the number above is not its heading.
+        if not any(w.rect.x0 < rect.x1 and w.rect.x1 > rect.x0
+                   and re.search(r"[^\W\d_]{2}", w.text) for w in line):
+            return None
+        parts = [(t, r) for t, r in _segments(line) if r.x0 < rect.x1 and r.x1 > rect.x0]
+        box = fitz.Rect(parts[0][1])
+        for _, r in parts[1:]:
+            box |= r
+        return " ".join(t for t, _ in parts), box
+
+    text, top = "", None
+    over = [line for line in lines if line[0].rect.y1 <= rect.y0 + 0.5 * rect.height]
+    for line in sorted(over, key=lambda line: -line[0].rect.y1):
+        part = column(line)
+        if part is None:
+            continue
+        if top is not None and top.y0 - part[1].y1 > 0.5 * top.height:
+            break  # the print over the label, not a line of it
+        text, top = f"{part[0]} {text}", part[1]
+        if label := _BOX_LABEL.search(text):
+            return label.group(0)
+        if text.count(" ") > 12 or _OTHER_LABEL.search(part[0]):
+            return ""
+    if top is not None:
+        return ""
+    under = [line for line in lines if 0 <= line[0].rect.y0 - rect.y1 + 2 <= rect.height + 2]
+    for line in sorted(under, key=lambda line: line[0].rect.y0):
+        if (part := column(line)) and (label := _BOX_LABEL.search(part[0])):
+            return label.group(0)
+    return ""
+
+
+def _boxed_identifiers(
+    text: str, spans: list[tuple[int, int, Word]], lines: list[list[Word]],
+    known: frozenset[str],
+) -> Iterable[tuple[int, int, str, str]]:
+    """Nine bare digits that only the form's layout names an identifier
+    (TAX-15650): the IRS forms hold an SSN without dashes, under its label.
+
+    Also every repeat of a number the document names an identifier elsewhere.
+    """
+    apart = list(text)
+    for (_, end, a), (start, _, b) in zip(spans, spans[1:]):
+        if b.rect.x0 - a.rect.x1 > 2 * max(a.rect.height, b.rect.height):
+            apart[end:start] = "\n" * (start - end)
+    for m in _NINE_DIGITS.finditer("".join(apart)):
+        digits = m.group(0).replace(" ", "")
+        rect = fitz.Rect()
+        for s, e, w in spans:
+            if s < m.end() and e > m.start():
+                rect |= w.rect
+        label = _box_label(rect, text[max(0, m.start() - 60):m.start()], lines)
+        if label or digits in known:
+            kind = "ssn" if re.match(r"S|ITIN", label, re.IGNORECASE) else (
+                "ein" if _EIN_LABEL.search(label) else "tin")
+            yield m.start(), m.end(), kind, digits
+
+
 def find_identifiers(
     page_index: int, words: list[Word], source: str, page: fitz.Page | None = None,
-    exact: bool = False, accounts: bool = False,
+    exact: bool = False, accounts: bool = False, known: frozenset[str] = frozenset(),
 ) -> list[Found]:
     """Locate identifiers in a page's words, spanning word boundaries.
 
     `page` lets the boxes to redact be located exactly (text layer) or on the
     page image (OCR lines). With ``accounts`` nine digits OCR read in a row with
     neither an identifier's dashes nor its label are hidden whole: a routing
-    number looks the same (TAX-15142).
+    number looks the same (TAX-15142). ``known`` numbers are identifiers wherever
+    they stand in the text layer.
     """
     found: list[Found] = []
     ocr = source == "ocr"
-    for line in _search_groups(words, ocr):
+    groups = _search_groups(words, ocr)
+    for line in groups:
         text = ""
         spans: list[tuple[int, int, Word]] = []
         for w in line:
@@ -559,7 +674,13 @@ def find_identifiers(
             start = len(text)
             text += w.text
             spans.append((start, len(text), w))
-        for start, end, kind, digits in _matches(text, ocr, exact):
+        matches = list(_matches(text, ocr, exact))
+        if not ocr:
+            matches += [
+                m for m in _boxed_identifiers(text, spans, groups, known)
+                if not any(m[0] < end and start < m[1] for start, end, _, _ in matches)
+            ]
+        for start, end, kind, digits in matches:
             whole = accounts and ocr and kind == "tin"
             cut = end if whole else _prefix_end(
                 normalize_confusions(text) if ocr else text, start, end)
@@ -1549,14 +1670,49 @@ def _print_only(pdf_bytes: bytes) -> bytes:
     return doc.tobytes(garbage=4, deflate=True)
 
 
+def _known_numbers(found: Iterable[Found]) -> frozenset[str]:
+    """The numbers a document's text layer names identifiers."""
+    return frozenset(
+        f.digits for f in found
+        if f.source == "text_layer" and f.kind in ("ssn", "ein", "tin") and len(f.digits) == 9
+    )
+
+
+def _fields_as_print(pdf_bytes: bytes) -> bytes:
+    """The document with its form fields turned into print (TAX-15650).
+
+    A box drawn over a live field leaves the number in the field.
+    """
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    changed = bool(doc.is_form_pdf)
+    if changed:
+        doc.bake(annots=False)
+    # The structure tree of a tagged form still points at its fields, which
+    # keeps them, values included, in the file; also in one flattened before.
+    for xref in range(1, doc.xref_length()):
+        try:
+            keys = set(doc.xref_get_keys(xref))
+        except fitz.mupdf.FzErrorBase:
+            continue  # a number the file lists with no object behind it
+        if keys & {"FT", "T"}:
+            for key in keys & {"V", "DV", "RV", "AP"}:
+                doc.xref_set_key(xref, key, "null")
+                changed = True
+    return doc.tobytes(garbage=3, deflate=True) if changed else pdf_bytes
+
+
 def _scan(
     doc: fitz.Document, pdf_bytes: bytes, ocr: OcrWords, accounts: bool = False
 ) -> tuple[list[Found], list[int]]:
     found: list[Found] = []
     ocr_pages: list[int] = []
+    layers = [text_layer_words(page, outside=accounts) for page in doc]
+    named = [find_identifiers(i, layers[i], "text_layer", page) for i, page in enumerate(doc)]
+    known = _known_numbers(f for hits in named for f in hits)
     for i, page in enumerate(doc):
-        words = text_layer_words(page, outside=accounts)
-        identifiers = find_identifiers(i, words, "text_layer", page)
+        words, identifiers = layers[i], named[i]
+        if known and any(n in "".join(w.text for w in words) for n in known):
+            identifiers = find_identifiers(i, words, "text_layer", page, known=known)
         found.extend(identifiers)
         if accounts:
             found.extend(find_accounts(i, words, "text_layer", page, identifiers))
@@ -1695,6 +1851,8 @@ def redact_identifiers(
     pdf_bytes = _as_pdf(data, media_type)
     if mask_account_numbers:
         pdf_bytes = _print_only(pdf_bytes)
+    else:
+        pdf_bytes = _fields_as_print(pdf_bytes)
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     read: dict[int, list[Word]] = {}
     # Pages read only for their small pictures: the print around those is in the
@@ -1744,6 +1902,7 @@ def redact_identifiers(
     # The text layer of every page is still searched.
     check_doc = fitz.open(stream=redacted, filetype="pdf")
     remaining: list[Found] = []
+    known = _known_numbers(found)
     suspect_left: list[int] = []
 
     def without_accounts(i: int, words: list[Word], source: str) -> list[Word]:
@@ -1766,7 +1925,7 @@ def redact_identifiers(
             and any(r.contains((w.rect.tl + w.rect.br) / 2) for r in slim)
         )
         words = without_accounts(i, words, "text_layer")
-        remaining.extend(find_identifiers(i, words, "text_layer", page))
+        remaining.extend(find_identifiers(i, words, "text_layer", page, known=known))
     # On a page read only for its pictures, a box clear of them changed nothing
     # that was read.
     boxed = {

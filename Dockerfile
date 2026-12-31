@@ -108,6 +108,10 @@ RUN python -c "import rapid_table, rapidocr, onnxruntime"
 ENV REQUIRE_BUILD_IDENTITY=true
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+# onnxruntime 1.30.0 tries to reach Microsoft's telemetry collector unless told
+# not to: 3 connection attempts in 25 s after one inference, 0 with this set
+# (TAX-16616). The service has a way out, so the switch must be in the image.
+ENV ORT_DISABLE_TELEMETRY=1
 
 # Expose port
 EXPOSE 8000
